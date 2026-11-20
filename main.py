@@ -25,7 +25,7 @@ app.add_middleware(
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 BRAVE_API_KEY     = os.environ.get("BRAVE_API_KEY", "")
 DEFAULT_MODEL     = os.environ.get("DEFAULT_MODEL", "claude-sonnet-5-5")
-BACKEND_VERSION   = "2026-10-29j (portfolio scan)"
+BACKEND_VERSION   = "2026-11-17a (portfolio: per-agency ratings, risky-issuer bullets)"
 NAME_MODEL        = os.environ.get("NAME_MODEL", "claude-haiku-5-5")   # fast model for issuer-name expansion
 DB_PATH           = os.environ.get("MUNIRADAR_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "muniradar.db"))
 
@@ -1099,7 +1099,7 @@ async def claude_json(system: str, prompt: str, max_tokens: int = 6000, model: O
 
 
 SCAN_SYSTEM = """You are a conservative municipal credit analyst at The Tribeca Group (Morgan Stanley) screening an outside portfolio for CREDIT RISK. Be skeptical and specific. Issuer-level credit only — ignore coupon, maturity, price and duration.
-Ratings: take them ONLY from the evidence provided (saved report or web results); use the most recent dated rating per agency; if an agency's rating is not in the evidence, use "NR". Never invent ratings.
+Ratings: take them ONLY from the evidence provided (saved report, web results, report text); use the most recent dated rating per agency — an outlook change or affirmation that names the rating also confirms it; older sources are acceptable if nothing newer exists. Use "NR" only if no evidence mentions that agency's rating for THIS obligor (not a related entity). Never invent ratings.
 Return ONLY JSON:
 {
   "issuer": "Full official name of the obligor/system",
@@ -1110,6 +1110,7 @@ Return ONLY JSON:
   "downgrade_risk": 1,
   "spread_beta": "low | medium | high",
   "key_risk": "The single biggest credit concern, <= 12 words",
+  "risk_bullets": ["1-3 bullets, each <= 22 words, on WHY this credit is risky or what its credit challenges are — specific facts and figures (e.g. 'Enrollment down 18% since 2019; operating deficits in 4 of last 5 years'). For a genuinely low-risk credit, give 1 bullet on its main watch item. Bullets are about the CREDIT itself (finances, economy, structure, sector, trends, rating direction) — never about data gaps or sourcing; put those in flags (e.g. 'ratings unverified'). Keep each bullet to one short sentence."],
   "flags": ["short tags, e.g. negative outlook, below A, unrated, conduit, project finance, land-secured, appropriation risk, small private college, standalone hospital, pension stress, structural deficit, declining population, concentration in one employer/taxpayer, litigation, recent downgrade"]
 }
 risk_score: 1 = very low credit risk (e.g. AAA/AA essential-service, stable), 3 = moderate, 5 = high (spec-grade, distressed or highly speculative structure).
@@ -1122,14 +1123,14 @@ Return ONLY JSON:
   "conservativeness": {"rank": 3, "label": "Very aggressive | Aggressive | Moderate | Conservative | Very conservative", "rationale": "2 sentences on why"},
   "summary": "2-3 sentence headline view of the portfolio's credit risk for a PM",
   "top_risks": [
-    {"title": "2-4 word risk name (e.g. Downgrade risk, Spread risk, Lower-quality exposure, Issuer concentration, Sector headwinds, Structural risk, State concentration)",
+    {"title": "2-4 word PORTFOLIO-LEVEL risk name (e.g. Sector concentration, State concentration, Lower-quality exposure, Downgrade exposure, Spread risk, Structural risk)",
      "severity": 4,
      "detail": "<= 25 words: what it is in this portfolio, with % of par where useful",
      "issuers": ["the issuers driving it"]}
   ],
   "strengths": ["<= 12 words each, at most 3"]
 }
-conservativeness.rank: 5 = very conservative (high-grade, diversified, stable), 1 = very aggressive. Severity: 1 = minor ... 5 = serious. Give exactly 5 top_risks, most severe first. Consider downgrade risk, spread risk (lower-rated, negative-outlook, deteriorating or high-beta credits will be more volatile), credit quality mix, unrated paper, issuer/sector/state concentration, sector headwinds and structural risks. Use the computed statistics — do not recompute them differently."""
+conservativeness.rank: 5 = very conservative (high-grade, diversified, stable), 1 = very aggressive. Severity: 1 = minor ... 5 = serious. Give exactly 3 top_risks, most severe first. They must be PORTFOLIO-LEVEL themes — sector or state concentration, credit-quality mix, share on negative outlook, structural or sector headwinds across holdings — not a single issuer's story (individual issuers are covered separately); name the issuers that drive each theme. Consider downgrade risk, spread risk (lower-rated, negative-outlook, deteriorating or high-beta credits will be more volatile), credit quality mix, unrated paper, issuer/sector/state concentration, sector headwinds and structural risks. Use the computed statistics — do not recompute them differently."""
 
 
 def _report_context(report: dict) -> str:
@@ -1154,14 +1155,27 @@ async def scan_issuer(group: dict) -> dict:
         context = _report_context(json.loads(row["report_json"]))
     else:
         search = group["search_name"] or name
+        if search.isupper():
+            search = plain_issuer_name(search)
         year = datetime.now().year
+        # One search per agency (one agency's pages can't crowd out the others) + recent negative news
         async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=4.0)) as client:
-            r1, r2 = await asyncio.gather(
-                brave_search(client, f"{search} Moody's S&P Fitch rating outlook", count=6),
+            rm, rs, rf, rn = await asyncio.gather(
+                brave_search(client, f"{search} Moody's rating outlook", count=4),
+                brave_search(client, f"{search} S&P Global Ratings rating outlook", count=4),
+                brave_search(client, f"{search} Fitch Ratings rating outlook", count=4),
                 brave_search(client, f"{search} downgrade negative outlook deficit lawsuit {year}", count=5, freshness="py"),
             )
-        context = "\n\n".join(x for x in [format_search_results(r1, "Web: ratings & outlooks"),
-                                         format_search_results(r2, "Web (past 12 months): negative developments")] if x)
+        # Read the best rating-agency page in full — snippets often leave out the letter grade
+        try:
+            reports = await asyncio.wait_for(fetch_report_texts(pick_report_urls(rf, rs, rm, limit=2)), timeout=10.0)
+        except asyncio.TimeoutError:
+            reports = ""
+        context = "\n\n".join(x for x in [format_search_results(rm, "Web (any date): Moody's rating references"),
+                                         format_search_results(rs, "Web (any date): S&P rating references"),
+                                         format_search_results(rf, "Web (any date): Fitch rating references"),
+                                         format_search_results(rn, "Web (past 12 months): negative developments"),
+                                         reports] if x)
     prompt = (f"Today is {datetime.now().strftime('%B %d, %Y')}.\n\n{group['section']}\n\n"
               f"CUSIPs held from this issuer: {', '.join(group['cusips'])}\n\n{context or '(no evidence found)'}")
     try:
@@ -1267,6 +1281,8 @@ async def run_portfolio(job: dict, holdings: list):
                 "risk_score": _clamp(sc.get("risk_score")), "downgrade_risk": _clamp(sc.get("downgrade_risk")),
                 "spread_beta": sc.get("spread_beta") if sc.get("spread_beta") in ("low", "medium", "high") else None,
                 "key_risk": sc.get("key_risk") or ("Issuer could not be identified — verify CUSIP" if g["unknown"] else ""),
+                "risk_bullets": [str(b) for b in (sc.get("risk_bullets") or [])][:3]
+                                or (["Issuer could not be identified from this CUSIP — verify it and review manually"] if g["unknown"] else []),
                 "flags": sc.get("flags") or (["unidentified"] if g["unknown"] else []),
                 "library_id": g.get("library_id"), "unknown": g["unknown"],
             })
