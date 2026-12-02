@@ -676,6 +676,16 @@ body { font-size: 16px; }
 .pi-rat { font-size: 13px; color: var(--text-muted); margin-top: 8px; }
 .pi-bullets { margin: 8px 0 0 18px; font-size: 14px; line-height: 1.55; color: var(--text); }
 .pi-bullets li { margin-bottom: 3px; }
+
+/* ─── FOOTNOTES ─── */
+sup.fn { font-size: 0.7em; line-height: 0; margin-left: 1px; }
+sup.fn a { color: var(--gold); text-decoration: none; font-weight: 700; }
+.fn-notes { line-height: 1.6; text-align: left; color: var(--text-muted); font-size: 13px; }
+.fn-notes .fn-title { text-align: left; }
+.fn-title { font-size: 11px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-dim); margin-bottom: 6px; }
+.fn-list { margin: 0 0 8px 20px; padding: 0; }
+.fn-list li { margin-bottom: 3px; }
+.fn-src { margin-top: 6px; }
 </style>
 
 <!-- no settings overlay -->
@@ -961,7 +971,8 @@ function renderCard(d, cusip) {
   const vsClass = v => v === 'above' ? 'vs-above' : v === 'below' ? 'vs-below' : 'vs-inline';
   const vsLabel = v => v === 'above' ? '↑ Above' : v === 'below' ? '↓ Below' : '→ In-line';
 
-  document.getElementById('results-area').innerHTML = `
+  const notes = (d.footnotes || []).filter(Boolean);
+  const html = `
   <div class="credit-card">
     ${savedBar(d.library)}
 
@@ -1100,10 +1111,18 @@ function renderCard(d, cusip) {
       <div class="analyst-rec">Overall recommendation: <strong style="color:${recColor}">${d.overall_recommendation || '—'}</strong></div>
     </div>
 
-    <!-- DATA NOTE -->
-    ${d.data_note ? `<div class="data-note">⚠ ${d.data_note}</div>` : ''}
+    <!-- NOTES (footnotes + data sources) -->
+    ${notes.length || d.data_note ? `
+    <div class="data-note fn-notes">
+      <div class="fn-title">Notes</div>
+      ${notes.length ? `<ol class="fn-list">${notes.map((n, k) => `<li id="fn-${k + 1}">${String(n).replace(/^\s*\[?\d+\]?[.):]?\s*/, '')}</li>`).join('')}</ol>` : ''}
+      ${d.data_note ? `<div class="fn-src"><strong>Sources:</strong> ${d.data_note}</div>` : ''}
+    </div>` : ''}
 
   </div>`;
+  // turn [1]-style markers into superscript footnote links (body only — the Notes list is added after)
+  document.getElementById('results-area').innerHTML = html.replace(/\s?\[(\d{1,2})\](?!\()/g,
+    (m, n) => notes.length >= +n ? `<sup class="fn"><a href="#fn-${n}">${n}</a></sup>` : '');
 }
 
 // ─── ISSUER LIBRARY ───

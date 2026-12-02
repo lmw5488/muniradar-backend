@@ -25,13 +25,13 @@ app.add_middleware(
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 BRAVE_API_KEY     = os.environ.get("BRAVE_API_KEY", "")
 DEFAULT_MODEL     = os.environ.get("DEFAULT_MODEL", "claude-sonnet-5-5")
-BACKEND_VERSION   = "2026-11-17a (portfolio: per-agency ratings, risky-issuer bullets)"
+BACKEND_VERSION   = "2026-11-20a (footnotes for unverified data)"
 NAME_MODEL        = os.environ.get("NAME_MODEL", "claude-haiku-5-5")   # fast model for issuer-name expansion
 DB_PATH           = os.environ.get("MUNIRADAR_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "muniradar.db"))
 
 SYSTEM_PROMPT = """You are a senior municipal credit analyst at The Tribeca Group, a professional fixed income portfolio management team at Morgan Stanley. Your job is to produce rigorous, opinionated credit intelligence cards for muni bond CUSIPs. You have deep expertise in municipal credit structures, revenue pledge analysis, intercept mechanisms, sector benchmarks, and investability frameworks.
 
-CRITICAL RULE — NEVER GUESS THE ISSUER OR RATINGS: All issuer identity data is provided from verified sources (Bloomberg or EMMA) in the ## Verified Bond Data section. Use ONLY that data for issuer name. For ratings, use Bloomberg data if provided; otherwise use ratings found in live web data. Do NOT invent or guess issuer names or ratings. If ratings are not confirmed, mark them NR and note the source uncertainty.
+CRITICAL RULE — NEVER GUESS THE ISSUER OR RATINGS: All issuer identity data is provided from verified sources (Bloomberg or EMMA) in the ## Verified Bond Data section. Use ONLY that data for issuer name. For ratings, use Bloomberg data if provided; otherwise use ratings found in live web data. Do NOT invent or guess issuer names or ratings. If ratings are not confirmed, mark them NR and add a footnote.
 
 Return ONLY valid JSON matching this exact schema — no preamble, no markdown, no explanation:
 {
@@ -48,7 +48,7 @@ Return ONLY valid JSON matching this exact schema — no preamble, no markdown, 
   ],
   "security_pledge": "Describe the legal pledge securing these bonds — property tax levy, net revenues, rate covenant, state intercept, etc. Be specific about priority.",
   "key_metrics": [
-    { "metric": "Metric name", "value": "Value with units AND its fiscal year, e.g. '1.9x (FY2025)'", "vs_median": "above | below | in-line", "notes": "Context vs sector median; say so if this is not the latest fiscal year" }
+    { "metric": "Metric name", "value": "Value with units AND its fiscal year, e.g. '1.9x (FY2025)'", "vs_median": "above | below | in-line", "notes": "Context vs sector median" }
   ],
   "strengths": ["Strength 1 — specific, factual", "Strength 2", "Strength 3"],
   "risks": ["Risk 1 — specific, factual", "Risk 2", "Risk 3"],
@@ -69,12 +69,19 @@ Return ONLY valid JSON matching this exact schema — no preamble, no markdown, 
   },
   "overall_recommendation": "ONE WORD ONLY: BUY | HOLD | REDUCE | AVOID (the stance on the issuer's credit)",
   "analyst_note": "2-3 sentence Tribeca AI Analyst take on the ISSUER's credit (not this specific bond): the single most important thing to know about this credit right now, and what would change the view. Be direct and opinionated.",
+  "footnotes": ["Footnote 1 text — e.g. 'Revenue mix not disclosed in available sources; shares estimated from sector norms.'", "Footnote 2 text"],
   "data_note": "Brief disclosure about data currency and sources used in this analysis — specify whether Bloomberg or EMMA was used for issuer identification, and how ratings were sourced"
 }
 
 KEY METRICS: use the MOST RECENT fiscal year available. The '## Full Text of Recent Reports' section (rating agency releases, financial statements) is the best source for current figures — prefer it over your training data. Always state the fiscal year of each figure.
 
-This is ISSUER-LEVEL credit research: the same card is reused for every CUSIP from this issuer, so never let a single bond's maturity, call, coupon or price drive any judgment. Be specific to the actual issuer. Use real figures where known. Do not give generic muni boilerplate. If data is uncertain, say so in the notes fields rather than omitting or fabricating. Distinguish between bond types within an issuer (e.g. LADWP Power vs Water; LAUSD GO vs COPs). When live web data is provided in the prompt, prioritize it over your training data for recent developments."""
+This is ISSUER-LEVEL credit research: the same card is reused for every CUSIP from this issuer, so never let a single bond's maturity, call, coupon or price drive any judgment. Be specific to the actual issuer. Use real figures where known. Do not give generic muni boilerplate. If data is uncertain, estimated, stale or could not be retrieved, footnote it (see FOOTNOTES) rather than omitting or fabricating.
+
+FOOTNOTES — keep the body of the card clean. Never write caveats such as "not disclosed", "could not be retrieved", "unconfirmed", "to be verified", "estimated", "not the latest fiscal year", "data unavailable" or "verify with official statements" inside description, service_area, revenue_sources, security_pledge, key_metrics, strengths, risks, recent_developments, ratings or investability. Instead:
+- Write the value or statement plainly, then append a numbered marker in square brackets, e.g. "~60% [1]", "1.9x (FY2023) [2]", "Senior lien net revenues [3]".
+- If a value could not be found at all, write "N/A" plus a marker, e.g. "N/A [4]".
+- Put the explanation in the "footnotes" array: footnotes[0] is note [1], footnotes[1] is note [2], and so on. Number markers in order of first appearance, reuse a number when the same caveat applies to several items, and keep each footnote to one sentence.
+- If nothing needs a caveat, return "footnotes": []. Distinguish between bond types within an issuer (e.g. LADWP Power vs Water; LAUSD GO vs COPs). When live web data is provided in the prompt, prioritize it over your training data for recent developments."""
 
 
 # ── Bloomberg data fetch (synchronous, runs in thread pool) ──────────────────
@@ -774,8 +781,8 @@ async def resolve_identity(cusip: str) -> dict:
                               f"\n  Commonly referred to as: {names.get('search_name', names['official_name'])}")
         if not names.get("confirmed", True):
             bloomberg_section += ("\n  WARNING: the specific system/obligor for this CUSIP could NOT be confirmed "
-                                  "(e.g. Power vs Water system). Do not assume one: say so prominently in issuer.description "
-                                  "and data_note, and keep the analysis to what is common to the issuer.")
+                                  "(e.g. Power vs Water system). Do not assume one: add a footnote marker in issuer.description "
+                                  "explaining it, and keep the analysis to what is common to the issuer.")
     identity = {"data_source": data_source, "issuer_name": issuer_name,
                 "official_name": names.get("official_name", ""),
                 "search_name": names.get("search_name") or names.get("official_name") or "",
@@ -943,7 +950,7 @@ async def credit_intel(req: CreditIntelRequest):
         data_instructions = """Generate a complete credit intelligence card. The issuer above is verified by Bloomberg's OpenFIGI service — that is the entity to analyze. Expand Bloomberg's short name to the full official issuer name (e.g. 'NEW YORK CITY-D' -> 'City of New York'), but do not substitute a different entity. The Bloomberg Terminal was unavailable, so ratings must be sourced from the live web data provided below.
 1. Analyze ONLY the OpenFIGI-identified issuer — do not guess a different one
 2. For ratings: take them from the live web data. Use the MOST RECENT dated rating or rating action found for each agency (an outlook change or affirmation also confirms the current rating). Older sources are acceptable if nothing newer exists — put the source date in last_action (e.g. "Affirmed A1, outlook revised to positive — Mar 2026")
-3. Mark an agency NR only if no web source mentions that agency's rating at all, and note web search was inconclusive
+3. Mark an agency NR only if no web source mentions that agency's rating at all, with a footnote that web search was inconclusive
 4. Revenue sources and security pledge — infer from security type and sector
 5. Recent developments — use live web data
 6. Investability is ISSUER-LEVEL: for each horizon (1, 5, 10, 15, 20 years), answer "is this issuer's credit safe to own out to that horizon?" based on its credit trajectory (finances, pensions, economy, structural balance, event risk). The same answer must apply to ANY CUSIP from this issuer — ignore this bond's own maturity, call date, coupon and price entirely
@@ -952,7 +959,7 @@ async def credit_intel(req: CreditIntelRequest):
         data_instructions = """Generate a complete credit intelligence card. The issuer name above is verified from EMMA — use it exactly. Bloomberg was unavailable so ratings must be sourced from the live web data provided below.
 1. Use ONLY the EMMA-verified issuer name — do not alter or guess it
 2. For ratings: take them from the live web data. Use the MOST RECENT dated rating or rating action found for each agency (an outlook change or affirmation also confirms the current rating). Older sources are acceptable if nothing newer exists — put the source date in last_action (e.g. "Affirmed A1, outlook revised to positive — Mar 2026")
-3. Mark an agency NR only if no web source mentions that agency's rating at all, and note web search was inconclusive
+3. Mark an agency NR only if no web source mentions that agency's rating at all, with a footnote that web search was inconclusive
 4. Revenue sources and security pledge — infer from security type and sector
 5. Recent developments — use live web data
 6. Investability is ISSUER-LEVEL: for each horizon (1, 5, 10, 15, 20 years), answer "is this issuer's credit safe to own out to that horizon?" based on its credit trajectory (finances, pensions, economy, structural balance, event risk). The same answer must apply to ANY CUSIP from this issuer — ignore this bond's own maturity, call date, coupon and price entirely
