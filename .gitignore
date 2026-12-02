@@ -4,3 +4,5 @@ muniradar-secrets.bat
 start-muniradar.command
 ngrok.zip
 ngrok.exe
+
+rating_actions.json

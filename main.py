@@ -25,7 +25,7 @@ app.add_middleware(
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 BRAVE_API_KEY     = os.environ.get("BRAVE_API_KEY", "")
 DEFAULT_MODEL     = os.environ.get("DEFAULT_MODEL", "claude-sonnet-5-5")
-BACKEND_VERSION   = "2026-11-20a (footnotes for unverified data)"
+BACKEND_VERSION   = "2026-12-02a (instant rating-actions banner)"
 NAME_MODEL        = os.environ.get("NAME_MODEL", "claude-haiku-5-5")   # fast model for issuer-name expansion
 DB_PATH           = os.environ.get("MUNIRADAR_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "muniradar.db"))
 
@@ -1371,7 +1371,16 @@ def portfolio_status(job_id: str):
 
 _ACTIONS_CACHE = {"at": 0.0, "items": []}
 _ACTIONS_LOCK  = asyncio.Lock()
-ACTIONS_TTL    = 4 * 3600
+ACTIONS_TTL    = 3 * 3600
+ACTIONS_FILE   = os.path.join(os.path.dirname(DB_PATH), "rating_actions.json")   # last good list, survives restarts
+
+try:
+    with open(ACTIONS_FILE) as _f:
+        _saved = json.load(_f)
+    if isinstance(_saved.get("items"), list):
+        _ACTIONS_CACHE.update(at=float(_saved.get("at") or 0), items=_saved["items"])
+except Exception:
+    pass
 ACTIONS_DAYS   = 14
 
 ACTION_QUERIES = [
@@ -1443,16 +1452,56 @@ async def build_rating_actions() -> list:
     return good[:25]
 
 
+async def refresh_rating_actions():
+    """Rebuild the banner list; keep the last good list if the rebuild comes back empty."""
+    if _ACTIONS_LOCK.locked():
+        return
+    async with _ACTIONS_LOCK:
+        try:
+            items = await build_rating_actions()
+        except Exception:
+            items = []
+        if items or not _ACTIONS_CACHE["items"]:
+            _ACTIONS_CACHE.update(at=time.time(), items=items)
+        else:
+            _ACTIONS_CACHE["at"] = time.time()
+        try:
+            with open(ACTIONS_FILE, "w") as f:
+                json.dump(_ACTIONS_CACHE, f)
+        except Exception:
+            pass
+
+
+def _actions_stale() -> bool:
+    ttl = ACTIONS_TTL if _ACTIONS_CACHE["items"] else 30 * 60   # retry sooner if the last attempt came back empty
+    return time.time() - _ACTIONS_CACHE["at"] > ttl
+
+
+async def _actions_loop():
+    # Keep the banner list fresh in the background so page loads never wait on it
+    while True:
+        if _actions_stale():
+            await refresh_rating_actions()
+        await asyncio.sleep(10 * 60)
+
+
+@app.on_event("startup")
+async def _start_actions_loop():
+    asyncio.create_task(_actions_loop())
+
+
 @app.get("/api/rating-actions")
 async def rating_actions(refresh: bool = False):
-    async with _ACTIONS_LOCK:
-        ttl = ACTIONS_TTL if _ACTIONS_CACHE["items"] else 30 * 60   # retry sooner if the last attempt came back empty
-        if refresh or time.time() - _ACTIONS_CACHE["at"] > ttl:
-            items = await build_rating_actions()
-            if items or not _ACTIONS_CACHE["items"]:
-                _ACTIONS_CACHE.update(at=time.time(), items=items)
-            else:
-                _ACTIONS_CACHE["at"] = time.time()   # keep the last good list rather than blanking the banner
+    if refresh:
+        await refresh_rating_actions()
+    elif not _ACTIONS_CACHE["items"] and _ACTIONS_LOCK.locked():
+        async with _ACTIONS_LOCK:   # first build already running (e.g. just after startup): wait for it
+            pass
+    elif _actions_stale() and not _ACTIONS_LOCK.locked():
+        if _ACTIONS_CACHE["items"]:
+            asyncio.create_task(refresh_rating_actions())   # serve the current list now, refresh behind it
+        else:
+            await refresh_rating_actions()                  # nothing to show yet: build it once
     return {"as_of": datetime.fromtimestamp(_ACTIONS_CACHE["at"], timezone.utc).isoformat(timespec="seconds")
                      if _ACTIONS_CACHE["at"] else None,
             "days": ACTIONS_DAYS, "items": _ACTIONS_CACHE["items"]}

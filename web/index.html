@@ -1593,16 +1593,29 @@ function abStart() {
   abTimer = setInterval(() => { if (!abPaused) abShow(abIdx + 1); }, 6000);
 }
 
+function abRender(items, first) {
+  const list = (items || []).filter(a => a && a.headline && a.url);
+  if (!list.length) return false;
+  const same = JSON.stringify(list) === JSON.stringify(abItems);
+  abItems = list;
+  if (same && !first) return true;
+  document.getElementById('actions-banner').hidden = false;
+  abShow(0, false);
+  if (abItems.length > 1) abStart();
+  return true;
+}
+
 async function loadRatingActions() {
+  // 1) show the last list this browser saw, instantly
+  try { abRender(JSON.parse(localStorage.getItem('muniradar.actions') || '[]'), true); } catch (e) {}
+  // 2) then fetch the backend's current list and swap it in if it changed
   try {
     const data = await libraryFetch('/api/rating-actions');
-    abItems = (data.items || []).filter(a => a.headline && a.url);
-    if (!abItems.length) return;
-    document.getElementById('actions-banner').hidden = false;
-    abShow(0, false);
-    if (abItems.length > 1) abStart();
+    if (abRender(data.items, !abItems.length)) {
+      try { localStorage.setItem('muniradar.actions', JSON.stringify(abItems)); } catch (e) {}
+    }
   } catch (err) {
-    // Banner is optional — stay hidden if the backend can't build it
+    // Banner is optional — keep whatever is showing if the backend can't be reached
   }
 }
 
