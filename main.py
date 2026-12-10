@@ -25,7 +25,7 @@ app.add_middleware(
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 BRAVE_API_KEY     = os.environ.get("BRAVE_API_KEY", "")
 DEFAULT_MODEL     = os.environ.get("DEFAULT_MODEL", "claude-sonnet-5-5")
-BACKEND_VERSION   = "2026-12-02a (instant rating-actions banner)"
+BACKEND_VERSION   = "2026-12-10a (corporate bond reports)"
 NAME_MODEL        = os.environ.get("NAME_MODEL", "claude-haiku-5-5")   # fast model for issuer-name expansion
 DB_PATH           = os.environ.get("MUNIRADAR_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "muniradar.db"))
 
@@ -297,6 +297,7 @@ def _parse_figi(entry) -> dict:
         "security_type": item.get("securityType", ""),
         "market_sector": item.get("marketSector", ""),
         "figi":          item.get("figi", ""),
+        "security_description": item.get("securityDescription", ""),
     }
 
 
@@ -921,6 +922,14 @@ async def credit_intel(req: CreditIntelRequest):
     cusip = req.cusip.strip().upper()
     model = req.model or DEFAULT_MODEL
 
+    # ── Corporate bond? (OpenFIGI market sector) -> data-first corporate report ──
+    figi = await get_issuer_from_openfigi(cusip)
+    if (figi or {}).get("market_sector") == "Corp":
+        try:
+            return await corp_report(cusip, figi, model)
+        except (RuntimeError, ValueError) as e:
+            raise HTTPException(status_code=500, detail=f"Corporate report failed: {e}")
+
     # ── Steps 1-2: Bloomberg -> OpenFIGI -> EMMA ──
     identity = await resolve_identity(cusip)
     data_source       = identity["data_source"]
@@ -1030,6 +1039,13 @@ async def lookup(req: LookupRequest):
     with db() as conn:
         iid = find_issuer(conn, cusip)
     if not iid:
+        figi = await get_issuer_from_openfigi(cusip)
+        if (figi or {}).get("market_sector") == "Corp":
+            with db() as conn:
+                iid = find_issuer(conn, cusip, issuer_key(corp_key(figi)))
+            if not iid:
+                return {"found": False}
+    if not iid:
         identity = await resolve_identity(cusip)
         if identity["data_source"] != "none":
             with db() as conn:
@@ -1129,6 +1145,7 @@ Return ONLY JSON:
 {
   "conservativeness": {"rank": 3, "label": "Very aggressive | Aggressive | Moderate | Conservative | Very conservative", "rationale": "2 sentences on why"},
   "summary": "2-3 sentence headline view of the portfolio's credit risk for a PM",
+  "advisor_summary": "A short plain-English paragraph (4-6 sentences, <= 110 words) a financial advisor can read in 30 seconds and relay to a client: overall how risky the portfolio's credit is, the 2-3 biggest concerns naming the specific issuers and % of the portfolio involved, and what to watch or consider. No jargon or acronyms (say 'lower-rated' not 'BBB', 'risk of a downgrade' not 'negative outlook', 'concentrated in one state' not 'geographic concentration'). Calm, factual tone; no buy/sell instructions",
   "top_risks": [
     {"title": "2-4 word PORTFOLIO-LEVEL risk name (e.g. Sector concentration, State concentration, Lower-quality exposure, Downgrade exposure, Spread risk, Structural risk)",
      "severity": 4,
@@ -1547,3 +1564,518 @@ def delete_issuer(issuer_id: int):
     if cur.rowcount == 0:
         raise HTTPException(status_code=404, detail="Not found")
     return {"deleted": issuer_id}
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CORPORATE BONDS — data-first issuer report (SEC financials, peer comps,
+# ratings, filings, news). Detected from OpenFIGI's market sector ("Corp").
+# All figures in the tables are computed here from SEC XBRL filings; Claude only
+# writes the commentary around them.
+# ══════════════════════════════════════════════════════════════════════════════
+
+# SEC asks automated tools to identify themselves with a name + contact email.
+SEC_UA = os.environ.get("SEC_USER_AGENT", "MuniRadar credit research tool")
+SEC_HEADERS = {"User-Agent": SEC_UA, "Accept-Encoding": "gzip, deflate"}
+SEC_TICKERS_FILE = os.path.join(os.path.dirname(DB_PATH), "sec_tickers.json")
+_SEC_TICKERS: dict = {"at": 0.0, "by_ticker": {}, "rows": []}
+_SEC_FACTS: dict = {}      # cik -> (time, parsed financials)
+_SEC_SEM = asyncio.Semaphore(6)   # SEC allows 10 requests/second
+
+CORP_CONCEPTS = {
+    # flows (income statement / cash flow)
+    "revenue":    ["Revenues", "RevenueFromContractWithCustomerExcludingAssessedTax",
+                   "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet", "SalesRevenueGoodsNet",
+                   "RevenuesNetOfInterestExpense"],
+    "op_income":  ["OperatingIncomeLoss"],
+    "net_income": ["NetIncomeLoss", "ProfitLoss", "NetIncomeLossAvailableToCommonStockholdersBasic"],
+    "da":         ["DepreciationDepletionAndAmortization", "DepreciationAmortizationAndAccretionNet",
+                   "DepreciationAndAmortization", "Depreciation"],
+    "interest":   ["InterestExpense", "InterestExpenseNonoperating", "InterestExpenseDebt",
+                   "InterestAndDebtExpense", "InterestPaidNet"],
+    "cfo":        ["NetCashProvidedByUsedInOperatingActivities",
+                   "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"],
+    "capex":      ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets",
+                   "PaymentsForCapitalImprovements"],
+    "dividends":  ["PaymentsOfDividends", "PaymentsOfDividendsCommonStock"],
+    "buybacks":   ["PaymentsForRepurchaseOfCommonStock"],
+    # instants (balance sheet)
+    "cash":       ["CashAndCashEquivalentsAtCarryingValue",
+                   "CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents", "Cash"],
+    "st_invest":  ["ShortTermInvestments", "MarketableSecuritiesCurrent", "AvailableForSaleSecuritiesDebtSecuritiesCurrent"],
+    "debt_total": ["LongTermDebt", "DebtLongtermAndShorttermCombinedAmount", "LongTermDebtAndCapitalLeaseObligationsIncludingCurrentMaturities"],
+    "debt_lt":    ["LongTermDebtNoncurrent", "LongTermDebtAndCapitalLeaseObligations"],
+    "debt_cur":   ["LongTermDebtCurrent", "LongTermDebtAndCapitalLeaseObligationsCurrent", "DebtCurrent"],
+    "st_borrow":  ["CommercialPaper", "ShortTermBorrowings"],
+    "assets":     ["Assets"],
+    "equity":     ["StockholdersEquity", "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"],
+    "cur_assets": ["AssetsCurrent"],
+    "cur_liab":   ["LiabilitiesCurrent"],
+}
+_INSTANT_KEYS = {"cash", "st_invest", "debt_total", "debt_lt", "debt_cur", "st_borrow", "assets", "equity",
+                 "cur_assets", "cur_liab"}
+
+_8K_ITEMS = {
+    "1.01": "Material agreement", "1.02": "Agreement terminated", "1.03": "Bankruptcy or receivership",
+    "2.01": "Acquisition or disposition completed", "2.02": "Results of operations", "2.03": "New debt obligation",
+    "2.04": "Debt acceleration trigger", "2.05": "Exit / restructuring costs", "2.06": "Material impairment",
+    "3.01": "Listing notice", "3.02": "Unregistered equity sale", "3.03": "Change to security holders' rights",
+    "4.01": "Auditor change", "4.02": "Prior financials no longer reliable", "5.01": "Change in control",
+    "5.02": "Officer / director change", "5.03": "Bylaws or fiscal year change", "5.07": "Shareholder vote",
+    "7.01": "Reg FD disclosure", "8.01": "Other events", "9.01": "Financial statements and exhibits",
+}
+
+
+def corp_ticker_root(figi: dict) -> str:
+    """'AAPL 3.85 05/04/43' -> 'AAPL'."""
+    return ((figi.get("ticker") or "").split() or [""])[0].upper()
+
+
+def corp_key(figi: dict) -> str:
+    return "CORP" + issuer_key(corp_ticker_root(figi) or figi.get("name", ""))
+
+
+def corp_bond_terms(figi: dict) -> dict:
+    """Coupon / maturity from Bloomberg's description, e.g. 'AAPL 3.85 05/04/43'."""
+    desc = figi.get("security_description") or figi.get("ticker") or ""
+    m = re.search(r"\s([\d.]+(?:\s\d/\d)?)\s+(\d{2}/\d{2}/\d{2,4})", " " + desc)
+    out = {"description": desc}
+    if m:
+        out["coupon"] = m.group(1)
+        mm, dd, yy = m.group(2).split("/")
+        out["maturity"] = f"{mm}/{dd}/{('20' + yy) if len(yy) == 2 else yy}"
+    return out
+
+
+def _norm_co(name: str) -> str:
+    n = re.sub(r"[^A-Z0-9 ]", " ", (name or "").upper())
+    n = re.sub(r"\b(INC|INCORPORATED|CORP|CORPORATION|CO|COMPANY|LLC|LP|LTD|PLC|HOLDINGS?|GROUP|THE|NEW|DEL|DE)\b", " ", n)
+    return re.sub(r"\s+", " ", n).strip()
+
+
+async def sec_get(client: httpx.AsyncClient, url: str):
+    async with _SEC_SEM:
+        for attempt in range(3):
+            try:
+                r = await client.get(url, headers=SEC_HEADERS, timeout=30.0)
+            except Exception:
+                r = None
+            if r is not None and r.status_code == 200:
+                return r.json()
+            if r is not None and r.status_code == 404:
+                return None
+            await asyncio.sleep(0.6 * (attempt + 1))
+    return None
+
+
+async def sec_tickers(client: httpx.AsyncClient) -> dict:
+    """SEC's ticker -> CIK list, cached on disk for a week."""
+    if _SEC_TICKERS["by_ticker"] and time.time() - _SEC_TICKERS["at"] < 7 * 86400:
+        return _SEC_TICKERS
+    data = None
+    try:
+        if time.time() - os.path.getmtime(SEC_TICKERS_FILE) < 7 * 86400:
+            with open(SEC_TICKERS_FILE) as f:
+                data = json.load(f)
+    except Exception:
+        data = None
+    if data is None:
+        data = await sec_get(client, "https://www.sec.gov/files/company_tickers.json")
+        if data:
+            try:
+                with open(SEC_TICKERS_FILE, "w") as f:
+                    json.dump(data, f)
+            except Exception:
+                pass
+    rows = list((data or {}).values())
+    _SEC_TICKERS.update(at=time.time(), rows=rows,
+                        by_ticker={str(r.get("ticker", "")).upper(): r for r in rows})
+    return _SEC_TICKERS
+
+
+def sec_find_cik(tk: dict, ticker: str, name: str) -> Optional[dict]:
+    hit = tk["by_ticker"].get((ticker or "").upper())
+    if hit:
+        return hit
+    want = _norm_co(name)
+    if not want:
+        return None
+    for r in tk["rows"]:
+        if _norm_co(r.get("title", "")) == want:
+            return r
+    for r in tk["rows"]:   # looser: Bloomberg names are often truncated
+        t = _norm_co(r.get("title", ""))
+        if t and (t.startswith(want) or want.startswith(t)) and min(len(t), len(want)) >= 5:
+            return r
+    return None
+
+
+def _d(s: str) -> datetime:
+    return datetime.strptime(s, "%Y-%m-%d")
+
+
+def _collect(facts: dict, names: list, instant: bool) -> list:
+    """Merge one metric across candidate XBRL concepts. Returns [(start, end, val)], latest filing per period,
+    first concept in the list wins for a period."""
+    gaap = (facts.get("facts") or {}).get("us-gaap") or {}
+    best: dict = {}
+    for rank, nm in enumerate(names):
+        units = (gaap.get(nm) or {}).get("units") or {}
+        for e in units.get("USD", []):
+            if e.get("form") not in ("10-K", "10-K/A", "10-Q", "10-Q/A", "20-F", "40-F", "10-KT"):
+                continue
+            end, start = e.get("end"), e.get("start")
+            if not end or (instant and start) or (not instant and not start):
+                continue
+            k = (start, end)
+            cand = (rank, e.get("filed", ""))
+            cur = best.get(k)
+            if cur is None or cand[0] < cur[0] or (cand[0] == cur[0] and cand[1] > cur[1]):
+                best[k] = (rank, e.get("filed", ""), float(e["val"]))
+    return sorted(((s, e, v[2]) for (s, e), v in best.items()), key=lambda x: x[1])
+
+
+def _days(s: str, e: str) -> int:
+    return (_d(e) - _d(s)).days
+
+
+def _near(a: str, b: str, tol: int = 20) -> bool:
+    return abs((_d(a) - _d(b)).days) <= tol
+
+
+def parse_financials(facts: dict, years: int = 4) -> dict:
+    """Annual columns (last N fiscal years) + an LTM column when a later quarter exists."""
+    flows = {k: _collect(facts, v, False) for k, v in CORP_CONCEPTS.items() if k not in _INSTANT_KEYS}
+    inst  = {k: _collect(facts, v, True) for k, v in CORP_CONCEPTS.items() if k in _INSTANT_KEYS}
+
+    # fiscal-year ends: use revenue (or op income / CFO) annual periods
+    base = flows["revenue"] or flows["op_income"] or flows["cfo"] or flows["net_income"]
+    annual_ends = sorted({e for s, e, v in base if 340 <= _days(s, e) <= 380})
+    annual_ends = annual_ends[-years:]
+    if not annual_ends:
+        return {}
+
+    def fy_val(series, end):
+        for s, e, v in series:
+            if e == end and 340 <= _days(s, e) <= 380:
+                return v
+        return None
+
+    def inst_val(series, end, tol=10):
+        best = None
+        for s, e, v in series:
+            if _near(e, end, tol):
+                best = v
+        return best
+
+    def ltm_val(series, last_fy_end):
+        """LTM = last FY + current YTD - prior-year YTD, using the latest 10-Q year-to-date figure."""
+        ytds = [(s, e, v) for s, e, v in series if 80 <= _days(s, e) <= 300 and _d(e) > _d(last_fy_end)]
+        if not ytds:
+            return None, None
+        end = max(e for s, e, v in ytds)
+        cur = max((x for x in ytds if x[1] == end), key=lambda x: _days(x[0], x[1]))
+        fy = next(((s, e, v) for s, e, v in series if e == last_fy_end and 340 <= _days(s, e) <= 380), None)
+        if not fy or not _near(cur[0], (_d(fy[1]) + timedelta(days=1)).strftime("%Y-%m-%d"), 20):
+            return None, end
+        prior = next(((s, e, v) for s, e, v in series
+                      if _near(s, fy[0], 20) and _near(e, (_d(cur[1]) - timedelta(days=365)).strftime("%Y-%m-%d"), 20)
+                      and abs(_days(s, e) - _days(cur[0], cur[1])) <= 20), None)
+        if not prior:
+            return None, end
+        return fy[2] + cur[2] - prior[2], end
+
+    cols = []
+    for end in annual_ends:
+        col = {"label": f"FY{end[:4]}", "end": end, "kind": "FY"}
+        for k, series in flows.items():
+            col[k] = fy_val(series, end)
+        for k, series in inst.items():
+            col[k] = inst_val(series, end)
+        cols.append(col)
+
+    # LTM column
+    last_fy = annual_ends[-1]
+    ltm = {"kind": "LTM"}
+    ltm_end = None
+    for k, series in flows.items():
+        v, end = ltm_val(series, last_fy)
+        ltm[k] = v
+        if end and (ltm_end is None or end > ltm_end):
+            ltm_end = end
+    if ltm_end and any(ltm.get(k) is not None for k in ("revenue", "op_income", "cfo")):
+        for k, series in inst.items():
+            ltm[k] = inst_val(series, ltm_end)
+        q = (_d(ltm_end).month - 1) // 3 + 1
+        ltm.update(label=f"LTM {_d(ltm_end).strftime('%b-%y')}", end=ltm_end)
+        cols.append(ltm)
+
+    for i, c in enumerate(cols):
+        _ratios(c, cols[i - 1] if i and cols[i - 1]["kind"] == "FY" and c["kind"] == "FY" else None)
+    return {"entity": facts.get("entityName", ""), "columns": cols}
+
+
+def _div(a, b):
+    try:
+        return a / b if a is not None and b not in (None, 0) else None
+    except Exception:
+        return None
+
+
+def _ratios(c: dict, prev: Optional[dict]):
+    debt = c.get("debt_total")
+    if debt is None and (c.get("debt_lt") is not None or c.get("debt_cur") is not None):
+        debt = (c.get("debt_lt") or 0) + (c.get("debt_cur") or 0)
+    if debt is not None or c.get("st_borrow"):
+        debt = (debt or 0) + (c.get("st_borrow") or 0)
+    c["total_debt"] = debt
+    liq = None if c.get("cash") is None else c["cash"] + (c.get("st_invest") or 0)
+    c["cash_liq"] = liq
+    c["net_debt"] = None if debt is None or liq is None else debt - liq
+    c["ebitda"] = None if c.get("op_income") is None else c["op_income"] + (c.get("da") or 0)
+    c["fcf"] = None if c.get("cfo") is None else c["cfo"] - abs(c.get("capex") or 0)
+    c["sh_returns"] = None if c.get("dividends") is None and c.get("buybacks") is None else \
+        abs(c.get("dividends") or 0) + abs(c.get("buybacks") or 0)
+    c["ebitda_margin"] = _div(c["ebitda"], c.get("revenue"))
+    c["op_margin"] = _div(c.get("op_income"), c.get("revenue"))
+    c["debt_ebitda"] = _div(debt, c["ebitda"]) if (c["ebitda"] or 0) > 0 else None
+    c["net_debt_ebitda"] = _div(c["net_debt"], c["ebitda"]) if (c["ebitda"] or 0) > 0 else None
+    c["ebitda_interest"] = _div(c["ebitda"], abs(c["interest"]) if c.get("interest") else None)
+    c["fcf_debt"] = _div(c["fcf"], debt) if debt else None
+    c["debt_cap"] = _div(debt, (debt or 0) + c["equity"]) if debt is not None and c.get("equity") is not None and (debt + c["equity"]) > 0 else None
+    c["current_ratio"] = _div(c.get("cur_assets"), c.get("cur_liab"))
+    c["rev_growth"] = _div((c.get("revenue") or 0) - (prev or {}).get("revenue", 0), (prev or {}).get("revenue")) \
+        if prev and c.get("revenue") is not None and prev.get("revenue") else None
+
+
+async def sec_financials(client: httpx.AsyncClient, cik: int) -> dict:
+    hit = _SEC_FACTS.get(cik)
+    if hit and time.time() - hit[0] < 86400:
+        return hit[1]
+    facts = await sec_get(client, f"https://data.sec.gov/api/xbrl/companyfacts/CIK{int(cik):010d}.json")
+    fin = parse_financials(facts) if facts else {}
+    _SEC_FACTS[cik] = (time.time(), fin)
+    return fin
+
+
+async def sec_recent_filings(client: httpx.AsyncClient, cik: int, days: int = 180) -> dict:
+    sub = await sec_get(client, f"https://data.sec.gov/submissions/CIK{int(cik):010d}.json")
+    if not sub:
+        return {}
+    r = (sub.get("filings") or {}).get("recent") or {}
+    cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    out = []
+    for i, form in enumerate(r.get("form", [])):
+        if form not in ("8-K", "8-K/A", "10-K", "10-Q", "10-K/A", "20-F", "6-K", "S-4", "424B2", "SC TO-T", "DEFM14A"):
+            continue
+        date = r["filingDate"][i]
+        if date < cutoff:
+            break
+        accn = r["accessionNumber"][i].replace("-", "")
+        items = [x.strip() for x in (r.get("items", [""] * (i + 1))[i] or "").split(",") if x.strip()]
+        desc = "; ".join(_8K_ITEMS.get(x, x) for x in items if x != "9.01") if form.startswith("8-K") else \
+            {"10-K": "Annual report", "10-Q": "Quarterly report", "424B2": "Bond / note offering prospectus",
+             "S-4": "Merger / exchange registration", "DEFM14A": "Merger proxy", "SC TO-T": "Tender offer"}.get(form, form)
+        out.append({"date": date, "form": form, "desc": desc or "Current report",
+                    "url": f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accn}/{r['primaryDocument'][i]}"})
+        if len(out) >= 14:
+            break
+    return {"sic": sub.get("sicDescription", ""), "name": sub.get("name", ""), "tickers": sub.get("tickers", []),
+            "state": (sub.get("addresses") or {}).get("business", {}).get("stateOrCountry", ""),
+            "fy_end": sub.get("fiscalYearEnd", ""), "filings": out}
+
+
+def _latest_col(fin: dict) -> dict:
+    cols = (fin or {}).get("columns") or []
+    return cols[-1] if cols else {}
+
+
+async def pick_peers(name: str, ticker: str, sic: str) -> list:
+    """Ask a fast model for 5 US-listed peers (SEC filers) to compare against."""
+    try:
+        res = await claude_json(
+            "You pick credit comparables. Return ONLY JSON.",
+            f"Company: {name} (ticker {ticker}); SEC industry: {sic}.\n"
+            "List the 5 closest US-listed public peers that file 10-Ks with the SEC: same industry and business mix, "
+            "similar scale where possible, issuers of corporate bonds preferred. Use their primary US stock ticker. "
+            'Return {"peers": [{"ticker": "XXX", "name": "Company"}]}. Do not include the company itself.',
+            max_tokens=1500, model=NAME_MODEL)
+        return [p for p in (res.get("peers") or []) if isinstance(p, dict) and p.get("ticker")][:6]
+    except Exception:
+        return []
+
+
+def _comp_row(name: str, ticker: str, fin: dict) -> Optional[dict]:
+    c = _latest_col(fin)
+    if not c or c.get("revenue") is None:
+        return None
+    return {"name": name, "ticker": ticker, "period": c.get("label"),
+            **{k: c.get(k) for k in ("revenue", "ebitda", "ebitda_margin", "debt_ebitda", "net_debt_ebitda",
+                                     "ebitda_interest", "fcf_debt", "debt_cap", "total_debt")}}
+
+
+def _median(vals):
+    v = sorted(x for x in vals if x is not None)
+    if not v:
+        return None
+    n = len(v)
+    return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
+
+
+def _fmt_money(v):
+    if v is None:
+        return "n/a"
+    a = abs(v)
+    s = f"{a / 1e9:,.1f}B" if a >= 1e9 else f"{a / 1e6:,.0f}M"
+    return ("-$" if v < 0 else "$") + s
+
+
+def _fmt_x(v):
+    return "n/a" if v is None else f"{v:.1f}x"
+
+
+def _fmt_pct(v):
+    return "n/a" if v is None else f"{v * 100:.1f}%"
+
+
+def corp_tables_text(fin: dict, comps: list, med: dict) -> str:
+    cols = fin.get("columns") or []
+    lines = ["## Financials computed from SEC XBRL filings (authoritative — do not change these numbers)"]
+    lines.append("Period | " + " | ".join(c["label"] for c in cols))
+    rows = [("Revenue", "revenue", _fmt_money), ("Revenue growth", "rev_growth", _fmt_pct),
+            ("EBITDA (op. income + D&A)", "ebitda", _fmt_money), ("EBITDA margin", "ebitda_margin", _fmt_pct),
+            ("Net income", "net_income", _fmt_money), ("Interest expense", "interest", _fmt_money),
+            ("Cash from operations", "cfo", _fmt_money), ("Capex", "capex", _fmt_money),
+            ("Free cash flow", "fcf", _fmt_money), ("Dividends + buybacks", "sh_returns", _fmt_money),
+            ("Cash + ST investments", "cash_liq", _fmt_money), ("Total debt", "total_debt", _fmt_money),
+            ("Net debt", "net_debt", _fmt_money), ("Debt / EBITDA", "debt_ebitda", _fmt_x),
+            ("Net debt / EBITDA", "net_debt_ebitda", _fmt_x), ("EBITDA / interest", "ebitda_interest", _fmt_x),
+            ("FCF / debt", "fcf_debt", _fmt_pct), ("Debt / capital", "debt_cap", _fmt_pct),
+            ("Current ratio", "current_ratio", _fmt_x)]
+    for label, k, f in rows:
+        lines.append(f"{label} | " + " | ".join(f(c.get(k)) for c in cols))
+    if comps:
+        lines.append("\n## Peer comparison (latest period each, from SEC filings)")
+        lines.append("Company | Period | Revenue | EBITDA margin | Debt/EBITDA | Net debt/EBITDA | EBITDA/interest | FCF/debt")
+        for r in comps:
+            lines.append(f"{r['name']} ({r['ticker']}) | {r['period']} | {_fmt_money(r['revenue'])} | {_fmt_pct(r['ebitda_margin'])} | "
+                         f"{_fmt_x(r['debt_ebitda'])} | {_fmt_x(r['net_debt_ebitda'])} | {_fmt_x(r['ebitda_interest'])} | {_fmt_pct(r['fcf_debt'])}")
+        lines.append(f"Peer median | | {_fmt_money(med.get('revenue'))} | {_fmt_pct(med.get('ebitda_margin'))} | "
+                     f"{_fmt_x(med.get('debt_ebitda'))} | {_fmt_x(med.get('net_debt_ebitda'))} | {_fmt_x(med.get('ebitda_interest'))} | {_fmt_pct(med.get('fcf_debt'))}")
+    return "\n".join(lines)
+
+
+CORP_SYSTEM = """You are a corporate credit analyst at The Tribeca Group (Morgan Stanley) writing a DATA-DRIVEN issuer credit report for investment-grade and high-yield bond investors. Be analytical and specific: cite figures, periods and changes. No recommendation, no price targets, no investability horizons, no opinions about whether to buy.
+
+The financial tables in the prompt were computed from the company's SEC filings and are authoritative: quote them exactly, never recompute differently or substitute other numbers. Ratings come only from the dated web evidence provided — use the most recent dated rating per agency (an outlook change or affirmation that names the rating also confirms it); NR only if no evidence mentions that agency's rating for THIS company. Never invent ratings.
+
+FOOTNOTES — keep the body clean. Never write caveats like "not disclosed", "could not be retrieved", "unconfirmed", "estimated" or "verify" in the body. Write the statement plainly, append a numbered marker like [1], and put the explanation in "footnotes" (footnotes[0] is [1]). Reuse numbers for the same caveat. If nothing needs a caveat, return [].
+
+Return ONLY JSON:
+{
+  "issuer": {"name": "Full legal name", "ticker": "Equity ticker", "sector": "Sector", "industry": "Industry",
+             "hq": "City, State/Country", "description": "2-3 sentences: what the company does, its scale, business mix and market position"},
+  "credit_profile": "IG | HY | Crossover | NR",
+  "ratings": {
+    "moodys": {"rating": "A1 | ... | NR", "outlook": "Stable | Positive | Negative | Watch | NR", "last_action": "Brief, with date"},
+    "sp":     {"rating": "...", "outlook": "...", "last_action": "..."},
+    "fitch":  {"rating": "...", "outlook": "...", "last_action": "..."}
+  },
+  "bond": {"seniority": "Senior unsecured | Senior secured | Subordinated | ... (footnote if inferred)", "issuing_entity": "Parent / named subsidiary", "notes": "One sentence on where this bond sits in the capital structure, if known"},
+  "key_takeaways": ["3-4 bullets, the most important credit facts with numbers"],
+  "income_statement": ["2-4 bullets on revenue, margin and earnings trends across the periods shown, with figures and % changes"],
+  "balance_sheet": ["2-4 bullets on debt, liquidity, leverage and capital structure changes across periods"],
+  "cash_flow": ["2-4 bullets on operating cash flow, capex, free cash flow and shareholder returns vs debt reduction"],
+  "peer_comparison": ["2-3 bullets positioning the company vs the peer table (leverage, margins, coverage, scale), naming peers"],
+  "liquidity_and_maturities": "1-2 sentences on liquidity sources and the debt maturity profile, from the evidence (footnote if not found)",
+  "recent_developments": [{"date": "Mon YYYY", "headline": "Short factual headline", "impact": "positive | negative | neutral", "detail": "1-2 sentences"}],
+  "credit_strengths": ["3 specific strengths with figures"],
+  "credit_risks": ["3-4 specific risks with figures: leverage trend, event risk (M&A, buybacks), cyclicality, refinancing, litigation"],
+  "footnotes": [],
+  "data_note": "One sentence on sources: SEC filings for financials, web for ratings/news"
+}"""
+
+
+async def corp_report(cusip: str, figi: dict, model: str) -> dict:
+    t0 = time.time()
+    ticker = corp_ticker_root(figi)
+    terms = corp_bond_terms(figi)
+    async with httpx.AsyncClient(timeout=30.0) as client:
+        tk = await sec_tickers(client)
+        hit = sec_find_cik(tk, ticker, figi.get("name", ""))
+        cik = int(hit["cik_str"]) if hit else None
+        name = (hit or {}).get("title") or figi.get("name", "")
+        fin, subs = ({}, {})
+        if cik:
+            fin, subs = await asyncio.gather(sec_financials(client, cik), sec_recent_filings(client, cik))
+        name = subs.get("name") or name
+
+        # peers + web evidence in parallel
+        async def peers_task():
+            if not cik:
+                return []
+            picks = await pick_peers(name, ticker, subs.get("sic", ""))
+            rows = []
+            found = [(p, sec_find_cik(tk, p["ticker"], p.get("name", ""))) for p in picks]
+            found = [(p, h) for p, h in found if h and int(h["cik_str"]) != cik][:5]
+            fins = await asyncio.gather(*[sec_financials(client, int(h["cik_str"])) for p, h in found])
+            for (p, h), f in zip(found, fins):
+                r = _comp_row(h.get("title") or p.get("name", ""), str(h.get("ticker") or p["ticker"]).upper(), f)
+                if r:
+                    rows.append(r)
+            return rows
+
+        search = plain_issuer_name(name) if name.isupper() else name
+        search = re.sub(r"\b(Inc|Corp|Corporation|Co|LLC|Ltd|plc|Holdings)\.?$", "", search, flags=re.I).strip(" ,.") or search
+
+        async def web_task():
+            async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=4.0)) as wc:
+                rm, rs, rf, news, debt = await asyncio.gather(
+                    brave_search(wc, f'"{search}" Moody\'s rating outlook', count=5),
+                    brave_search(wc, f'"{search}" S&P Global Ratings rating outlook', count=5),
+                    brave_search(wc, f'"{search}" Fitch Ratings rating outlook', count=5),
+                    brave_search(wc, f'"{search}" bonds OR debt OR earnings OR guidance news', count=8, freshness="pm"),
+                    brave_search(wc, f'"{search}" notes offering OR refinancing OR acquisition OR downgrade OR upgrade', count=6, freshness="py"),
+                )
+            try:
+                texts = await asyncio.wait_for(fetch_report_texts(pick_report_urls(rm, rs, rf, limit=2)), timeout=12.0)
+            except Exception:
+                texts = ""
+            return (format_search_results(rm, "Moody's rating evidence") + format_search_results(rs, "S&P rating evidence")
+                    + format_search_results(rf, "Fitch rating evidence") + format_search_results(news, "Recent news (past month)")
+                    + format_search_results(debt, "Debt / M&A / rating news (past year)") + (texts or ""))
+
+        comps, web = await asyncio.gather(peers_task(), web_task())
+
+    if not fin.get("columns"):
+        fin = {"columns": []}
+    med = {k: _median([r.get(k) for r in comps]) for k in
+           ("revenue", "ebitda_margin", "debt_ebitda", "net_debt_ebitda", "ebitda_interest", "fcf_debt", "debt_cap")}
+    filings_txt = "\n".join(f"- {f['date']} {f['form']}: {f['desc']}" for f in subs.get("filings", []))
+    prompt = (f"Bond CUSIP {cusip}: {terms.get('description')} (Bloomberg OpenFIGI: issuer '{figi.get('name')}', "
+              f"security type {figi.get('security_type')}).\nCompany per SEC: {name} (CIK {cik or 'not found'}), "
+              f"industry: {subs.get('sic') or 'n/a'}, state/country: {subs.get('state') or 'n/a'}.\n\n"
+              + (corp_tables_text(fin, comps, med) if fin["columns"] else
+                 "## Financials\nNo SEC XBRL financials were found for this issuer (private, foreign or subsidiary issuer). "
+                 "Use web evidence and footnote every figure.")
+              + (f"\n\n## Recent SEC filings (last 180 days)\n{filings_txt}" if filings_txt else "")
+              + f"\n\n{web}")
+    intel = await claude_json(CORP_SYSTEM, prompt, max_tokens=16000, model=model)
+
+    intel["kind"] = "corp"
+    intel["bond_terms"] = terms
+    intel["financials"] = fin["columns"]
+    intel["comps"] = comps
+    intel["comps_median"] = med
+    intel["filings"] = subs.get("filings", [])
+    intel["sec_cik"] = cik
+    intel["seconds"] = round(time.time() - t0, 1)
+    iss = intel.setdefault("issuer", {})
+    iss.setdefault("name", name)
+    iss["state"] = ticker                              # library list shows ticker in place of state
+    iss["sector"] = "Corporate · " + (iss.get("industry") or iss.get("sector") or subs.get("sic") or "")
+    try:
+        identity = {"issuer_name": name, "official_name": corp_key(figi), "blp_data": {}}
+        intel["library"] = save_report(cusip, identity, intel)
+    except Exception:
+        pass
+    return intel

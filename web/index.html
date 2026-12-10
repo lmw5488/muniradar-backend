@@ -686,6 +686,55 @@ sup.fn a { color: var(--gold); text-decoration: none; font-weight: 700; }
 .fn-list { margin: 0 0 8px 20px; padding: 0; }
 .fn-list li { margin-bottom: 3px; }
 .fn-src { margin-top: 6px; }
+
+/* ─── ADVISOR SUMMARY ─── */
+.pf-advisor { border-left: 4px solid var(--gold); }
+.pf-advisor-text { font-size: 17px; line-height: 1.7; color: var(--text); }
+.pf-copy { background: transparent; border: 1px solid var(--border); color: var(--text-muted); border-radius: 6px; padding: 4px 12px; font-size: 12px; cursor: pointer; text-transform: none; letter-spacing: 0; }
+.pf-copy:hover { border-color: var(--gold); color: var(--gold); }
+
+/* ─── CORPORATE REPORT ─── */
+.c-bond { display: flex; flex-wrap: wrap; gap: 10px 28px; margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border-dim); }
+.c-bond div { display: flex; flex-direction: column; }
+.c-bond span { font-size: 11px; letter-spacing: .08em; text-transform: uppercase; color: var(--text-dim); }
+.c-bond strong { font-size: 14px; font-weight: 600; color: var(--text); margin-top: 2px; }
+.c-bond-note { font-size: 13px; color: var(--text-muted); margin-top: 10px; }
+.c-take { border-left: 4px solid var(--gold); }
+.c-bul { margin: 0 0 0 18px; padding: 0; font-size: 14px; line-height: 1.6; }
+.c-bul li { margin-bottom: 6px; }
+.c-empty { color: var(--text-muted); font-size: 13px; }
+.c-text { font-size: 14px; line-height: 1.6; }
+.c-three { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+@media (max-width: 900px) { .c-three { grid-template-columns: 1fr; } }
+.c-scroll { overflow-x: auto; }
+.c-table { width: 100%; border-collapse: collapse; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+.c-table th { text-align: right; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--text-dim); padding: 6px 10px; border-bottom: 1px solid var(--border); white-space: nowrap; }
+.c-table th:first-child, .c-table td:first-child { text-align: left; }
+.c-table td { text-align: right; padding: 6px 10px; border-bottom: 1px solid var(--border-dim); white-space: nowrap; }
+.c-table td:first-child { color: var(--text-muted); }
+.c-table .c-group td { color: var(--gold); font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; padding-top: 14px; border-bottom: 1px solid var(--border); }
+.c-table .c-ltm { background: rgba(201,169,110,0.06); }
+.c-table td.c-up { color: var(--green); }
+.c-table td.c-down { color: var(--red); }
+.c-legend { font-size: 11.5px; color: var(--text-dim); margin-top: 8px; }
+.c-legend .c-up { color: var(--green); } .c-legend .c-down { color: var(--red); }
+.c-comps .c-self td { background: rgba(201,169,110,0.08); font-weight: 600; color: var(--text); }
+.c-comps .c-self td:first-child { color: var(--gold); }
+.c-comps .c-self td.c-up { color: var(--green); }
+.c-comps .c-self td.c-down { color: var(--red); }
+.c-comps .c-med td { font-style: italic; color: var(--text-muted); border-top: 1px solid var(--border); }
+.c-tk { font-size: 11px; color: var(--text-dim); font-family: 'IBM Plex Mono', monospace; margin-left: 4px; }
+.c-sparks { display: grid; grid-template-columns: repeat(6, 1fr); gap: 12px; }
+@media (max-width: 1100px) { .c-sparks { grid-template-columns: repeat(3, 1fr); } }
+.c-spark { background: var(--surface-2); border: 1px solid var(--border-dim); border-radius: 8px; padding: 10px 12px; }
+.c-spark-lbl { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--text-dim); }
+.c-spark-val { font-size: 18px; font-weight: 700; margin: 2px 0 4px; }
+.c-spark-rng { font-size: 10.5px; color: var(--text-dim); margin-top: 2px; }
+.c-filing { display: grid; grid-template-columns: 74px 52px 1fr; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--border-dim); font-size: 13px; color: var(--text); text-decoration: none; }
+.c-filing:hover { color: var(--gold); }
+.c-f-date { color: var(--text-dim); } .c-f-form { font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; color: var(--gold); }
+.c-ra { font-size: 12.5px; color: var(--text-muted); padding: 5px 0; border-bottom: 1px solid var(--border-dim); }
+.c-ra span { font-weight: 700; font-size: 10px; margin-right: 6px; }
 </style>
 
 <!-- no settings overlay -->
@@ -884,7 +933,7 @@ async function runIntel(forceNew) {
     'Identifying issuer from CUSIP…',
     'Pulling credit fundamentals…',
     'Synthesizing ratings & metrics…',
-    'Generating investability assessment…',
+    'Analyzing financials & ratings…',
     'Building credit intel card…'
   ];
 
@@ -945,6 +994,7 @@ async function runIntel(forceNew) {
 
 // ─── RENDER ───
 function renderCard(d, cusip) {
+  if (d.kind === 'corp') return renderCorpCard(d, cusip);
   d.overall_recommendation = normRec(d.overall_recommendation) || d.overall_recommendation;
   const i = d.issuer || {};
   const r = d.ratings || {};
@@ -1122,6 +1172,206 @@ function renderCard(d, cusip) {
   // turn [1]-style markers into superscript footnote links (body only — the Notes list is added after)
   document.getElementById('results-area').innerHTML = html.replace(/\s?\[(\d{1,2})\](?!\()/g,
     (m, n) => notes.length >= +n ? `<sup class="fn"><a href="#fn-${n}">${n}</a></sup>` : '');
+}
+
+// ─── CORPORATE BOND REPORT (data-first) ───
+const cMoney = v => { if (v == null || isNaN(v)) return '—'; const a = Math.abs(v); const s = a >= 1e9 ? (a / 1e9).toFixed(1) + 'B' : (a / 1e6).toFixed(0) + 'M'; return (v < 0 ? '-$' : '$') + s; };
+const cX = v => v == null || isNaN(v) ? '—' : v.toFixed(1) + 'x';
+const cPct = v => v == null || isNaN(v) ? '—' : (v * 100).toFixed(1) + '%';
+
+// better = 1 if higher is better, -1 if lower is better, 0 neutral
+const CORP_ROWS = [
+  ['Income Statement'],
+  ['Revenue', 'revenue', cMoney, 1],
+  ['Revenue growth', 'rev_growth', cPct, 1],
+  ['EBITDA', 'ebitda', cMoney, 1],
+  ['EBITDA margin', 'ebitda_margin', cPct, 1],
+  ['Operating margin', 'op_margin', cPct, 1],
+  ['Net income', 'net_income', cMoney, 1],
+  ['Interest expense', 'interest', cMoney, -1],
+  ['Cash Flow'],
+  ['Cash from operations', 'cfo', cMoney, 1],
+  ['Capex', 'capex', cMoney, 0],
+  ['Free cash flow', 'fcf', cMoney, 1],
+  ['Dividends + buybacks', 'sh_returns', cMoney, 0],
+  ['Balance Sheet'],
+  ['Cash + ST investments', 'cash_liq', cMoney, 1],
+  ['Total debt', 'total_debt', cMoney, -1],
+  ['Net debt', 'net_debt', cMoney, -1],
+  ['Total equity', 'equity', cMoney, 1],
+  ['Credit Ratios'],
+  ['Debt / EBITDA', 'debt_ebitda', cX, -1],
+  ['Net debt / EBITDA', 'net_debt_ebitda', cX, -1],
+  ['EBITDA / interest', 'ebitda_interest', cX, 1],
+  ['FCF / debt', 'fcf_debt', cPct, 1],
+  ['Debt / capital', 'debt_cap', cPct, -1],
+  ['Current ratio', 'current_ratio', cX, 1],
+];
+
+function cTrendClass(cur, prev, better) {
+  if (!better || cur == null || prev == null || isNaN(cur) || isNaN(prev) || prev === 0) return '';
+  const ch = (cur - prev) / Math.abs(prev);
+  if (Math.abs(ch) < 0.02) return '';
+  return (ch > 0) === (better > 0) ? 'c-up' : 'c-down';
+}
+
+function cSpark(cols, key, fmt, better) {
+  const pts = cols.map(c => c[key]).map(v => (v == null || isNaN(v)) ? null : v);
+  const vals = pts.filter(v => v != null);
+  if (vals.length < 2) return '';
+  const W = 180, H = 46, pad = 5;
+  const lo = Math.min(...vals), hi = Math.max(...vals), span = hi - lo || Math.abs(hi) || 1;
+  const xy = pts.map((v, i) => v == null ? null : [pad + i * (W - 2 * pad) / Math.max(1, pts.length - 1), H - pad - (v - lo) / span * (H - 2 * pad)]);
+  const line = xy.filter(Boolean).map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
+  const first = vals[0], last = vals[vals.length - 1];
+  const good = better === 0 ? null : ((last - first) >= 0) === (better > 0);
+  const col = good == null ? 'var(--gold)' : good ? 'var(--green)' : 'var(--red)';
+  const lastPt = xy.filter(Boolean).pop();
+  return `<svg viewBox="0 0 ${W} ${H}" width="100%" height="${H}" preserveAspectRatio="none" aria-hidden="true">
+    <path d="${line}" fill="none" stroke="${col}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+    <circle cx="${lastPt[0]}" cy="${lastPt[1]}" r="3" fill="${col}"/></svg>`;
+}
+
+function renderCorpCard(d, cusip) {
+  const i = d.issuer || {}, r = d.ratings || {}, b = d.bond || {}, t = d.bond_terms || {};
+  const cols = d.financials || [];
+  const comps = d.comps || [], med = d.comps_median || {};
+  const notes = (d.footnotes || []).filter(Boolean);
+  const ratingBadge = (agency, cls, o) => o && o.rating && o.rating !== 'NR' ? `
+    <div class="rating-badge ${cls}"><div class="agency">${agency}</div><div class="rating-val">${escHtml(o.rating)}</div><div class="outlook">${escHtml(o.outlook || '')}</div></div>` : '';
+  const prof = (d.credit_profile || '').toUpperCase();
+  const profColor = prof === 'IG' ? 'var(--green)' : prof === 'HY' ? 'var(--red)' : 'var(--amber)';
+  const bullets = arr => (arr || []).length ? `<ul class="c-bul">${arr.map(x => `<li>${x}</li>`).join('')}</ul>` : '<div class="c-empty">—</div>';
+  const impactClass = imp => imp === 'positive' ? 'impact-positive' : imp === 'negative' ? 'impact-negative' : 'impact-neutral';
+
+  // Financial summary table
+  const finTable = cols.length ? `
+    <div class="c-scroll"><table class="c-table">
+      <thead><tr><th></th>${cols.map(c => `<th class="${c.kind === 'LTM' ? 'c-ltm' : ''}">${escHtml(c.label)}</th>`).join('')}</tr></thead>
+      <tbody>${CORP_ROWS.map(row => row.length === 1
+        ? `<tr class="c-group"><td colspan="${cols.length + 1}">${row[0]}</td></tr>`
+        : `<tr><td>${row[0]}</td>${cols.map((c, k) => {
+            const prev = k ? cols[k - 1] : null;
+            return `<td class="${cTrendClass(c[row[1]], prev && prev[row[1]], row[3])} ${c.kind === 'LTM' ? 'c-ltm' : ''}">${row[2](c[row[1]])}</td>`;
+          }).join('')}</tr>`).join('')}
+      </tbody></table></div>
+    <div class="c-legend"><span class="c-up">■</span> improved vs prior column &nbsp; <span class="c-down">■</span> weakened &nbsp;·&nbsp; EBITDA = operating income + D&amp;A · LTM = last twelve months · Source: SEC filings (XBRL)</div>`
+    : '<div class="c-empty">No SEC financial statements found for this issuer[*].</div>';
+
+  // Trend sparklines
+  const sparks = cols.length >= 2 ? `
+    <div class="c-sparks">${[['Revenue', 'revenue', cMoney, 1], ['EBITDA margin', 'ebitda_margin', cPct, 1], ['Debt / EBITDA', 'debt_ebitda', cX, -1],
+      ['Free cash flow', 'fcf', cMoney, 1], ['EBITDA / interest', 'ebitda_interest', cX, 1], ['Net debt', 'net_debt', cMoney, -1]].map(([lbl, k, f, bt]) => {
+        const last = cols[cols.length - 1][k];
+        return `<div class="c-spark"><div class="c-spark-lbl">${lbl}</div><div class="c-spark-val">${f(last)}</div>${cSpark(cols, k, f, bt)}
+          <div class="c-spark-rng">${escHtml(cols[0].label)} → ${escHtml(cols[cols.length - 1].label)}</div></div>`;
+      }).join('')}</div>` : '';
+
+  // Peer comps
+  const issuerLast = cols[cols.length - 1] || {};
+  const compCols = [['Revenue', 'revenue', cMoney, 0], ['EBITDA margin', 'ebitda_margin', cPct, 1], ['Debt / EBITDA', 'debt_ebitda', cX, -1],
+    ['Net debt / EBITDA', 'net_debt_ebitda', cX, -1], ['EBITDA / interest', 'ebitda_interest', cX, 1], ['FCF / debt', 'fcf_debt', cPct, 1]];
+  const vsMed = (v, m, bt) => (!bt || v == null || m == null) ? '' : ((v - m) * bt > 0 ? 'c-up' : (v - m) * bt < 0 ? 'c-down' : '');
+  const compTable = comps.length ? `
+    <div class="c-scroll"><table class="c-table c-comps">
+      <thead><tr><th>Company</th><th>Period</th>${compCols.map(c => `<th>${c[0]}</th>`).join('')}</tr></thead>
+      <tbody>
+        <tr class="c-self"><td>${escHtml(i.name || '')} <span class="c-tk">${escHtml(i.ticker || i.state || '')}</span></td><td>${escHtml(issuerLast.label || '')}</td>
+          ${compCols.map(c => `<td class="${vsMed(issuerLast[c[1]], med[c[1]], c[3])}">${c[2](issuerLast[c[1]])}</td>`).join('')}</tr>
+        ${comps.map(p => `<tr><td>${escHtml(p.name)} <span class="c-tk">${escHtml(p.ticker)}</span></td><td>${escHtml(p.period || '')}</td>
+          ${compCols.map(c => `<td>${c[2](p[c[1]])}</td>`).join('')}</tr>`).join('')}
+        <tr class="c-med"><td>Peer median</td><td></td>${compCols.map(c => `<td>${c[2](med[c[1]])}</td>`).join('')}</tr>
+      </tbody></table></div>
+    <div class="c-legend">Issuer row colored vs peer median: <span class="c-up">■</span> stronger &nbsp; <span class="c-down">■</span> weaker · Peers chosen by AI, figures from each company's SEC filings</div>`
+    : '<div class="c-empty">No peer financials available.</div>';
+
+  const filings = (d.filings || []).length ? (d.filings || []).map(f => `
+    <a class="c-filing" href="${escHtml(f.url)}" target="_blank" rel="noopener">
+      <span class="c-f-date">${escHtml(fmtShortDate(f.date))}</span><span class="c-f-form">${escHtml(f.form)}</span><span>${escHtml(f.desc)}</span></a>`).join('')
+    : '<div class="c-empty">No SEC filings in the last 6 months.</div>';
+
+  const html = `
+  <div class="credit-card corp-card">
+    ${savedBar(d.library)}
+
+    <div class="card-header">
+      <div class="issuer-row">
+        <div>
+          <div class="issuer-name">${escHtml(i.name || 'Unknown Issuer')}</div>
+          <div class="issuer-meta">
+            <span class="chip">${escHtml(i.ticker || i.state || '—')}</span>
+            <span class="chip">${escHtml(i.industry || i.sector || 'Corporate')}</span>
+            ${prof ? `<span class="chip" style="color:${profColor};border-color:${profColor}">${escHtml(prof)}</span>` : ''}
+            <span class="chip neutral" style="font-family:'IBM Plex Mono',monospace;font-size:10px;">${escHtml(cusip)}</span>
+          </div>
+        </div>
+        <div class="rating-badges">${ratingBadge("Moody's", 'moodys', r.moodys)}${ratingBadge('S&P', 'sp', r.sp)}${ratingBadge('Fitch', 'fitch', r.fitch)}</div>
+      </div>
+      ${i.description ? `<div class="issuer-description">${i.description}</div>` : ''}
+      <div class="c-bond">
+        <div><span>This bond</span><strong>${escHtml(t.description || cusip)}</strong></div>
+        ${t.coupon ? `<div><span>Coupon</span><strong>${escHtml(t.coupon)}%</strong></div>` : ''}
+        ${t.maturity ? `<div><span>Maturity</span><strong>${escHtml(t.maturity)}</strong></div>` : ''}
+        ${b.seniority ? `<div><span>Ranking</span><strong>${b.seniority}</strong></div>` : ''}
+        ${b.issuing_entity ? `<div><span>Issuer entity</span><strong>${b.issuing_entity}</strong></div>` : ''}
+        ${i.hq ? `<div><span>HQ</span><strong>${escHtml(i.hq)}</strong></div>` : ''}
+      </div>
+      ${b.notes ? `<div class="c-bond-note">${b.notes}</div>` : ''}
+    </div>
+
+    ${(d.key_takeaways || []).length ? `<div class="section-card c-take"><div class="section-title">Key Credit Takeaways</div>${bullets(d.key_takeaways)}</div>` : ''}
+
+    ${sparks ? `<div class="section-card"><div class="section-title">Trends</div>${sparks}</div>` : ''}
+
+    <div class="section-card"><div class="section-title">Financial Summary</div>${finTable}</div>
+
+    <div class="c-three">
+      <div class="section-card"><div class="section-title">Income Statement</div>${bullets(d.income_statement)}</div>
+      <div class="section-card"><div class="section-title">Balance Sheet</div>${bullets(d.balance_sheet)}</div>
+      <div class="section-card"><div class="section-title">Cash Flow</div>${bullets(d.cash_flow)}</div>
+    </div>
+
+    <div class="section-card"><div class="section-title">Peer Comparison</div>${compTable}${(d.peer_comparison || []).length ? `<div style="margin-top:14px">${bullets(d.peer_comparison)}</div>` : ''}</div>
+
+    ${d.liquidity_and_maturities ? `<div class="section-card"><div class="section-title">Liquidity &amp; Maturities</div><div class="c-text">${d.liquidity_and_maturities}</div></div>` : ''}
+
+    <div class="two-col">
+      <div class="section-card"><div class="section-title" style="color:var(--green)">Credit Strengths</div>${bullets(d.credit_strengths)}</div>
+      <div class="section-card"><div class="section-title" style="color:var(--red)">Credit Risks</div>${bullets(d.credit_risks)}</div>
+    </div>
+
+    <div class="two-col">
+      <div class="section-card">
+        <div class="section-title">Recent Developments</div>
+        ${(d.recent_developments || []).length ? d.recent_developments.map(n => `
+          <div class="news-item"><div class="news-meta"><span class="news-date">${escHtml(n.date || '')}</span><span class="impact-pill ${impactClass(n.impact)}">${escHtml(n.impact || '')}</span></div>
+          <div class="news-headline">${n.headline || ''}</div>${n.detail ? `<div class="news-detail">${n.detail}</div>` : ''}</div>`).join('') : '<div class="c-empty">No recent developments found.</div>'}
+      </div>
+      <div class="section-card">
+        <div class="section-title">SEC Filings · Last 6 Months</div>
+        ${filings}
+        ${(r.moodys?.last_action || r.sp?.last_action || r.fitch?.last_action) ? `
+          <div class="section-title" style="font-size:10px;margin:16px 0 8px">Rating Actions</div>
+          ${[['MDY', '#e05c5c', r.moodys], ['S&P', '#3b82f6', r.sp], ['FTCH', '#8b5cf6', r.fitch]].filter(x => x[2]?.last_action && x[2].rating !== 'NR').map(x => `
+            <div class="c-ra"><span style="color:${x[1]}">${x[0]}</span>${x[2].last_action}</div>`).join('')}` : ''}
+      </div>
+    </div>
+
+    ${notes.length || d.data_note ? `
+    <div class="data-note fn-notes">
+      <div class="fn-title">Notes</div>
+      ${notes.length ? `<ol class="fn-list">${notes.map((n, k) => `<li id="fn-${k + 1}">${String(n).replace(/^\s*\[?\d+\]?[.):]?\s*/, '')}</li>`).join('')}</ol>` : ''}
+      ${d.data_note ? `<div class="fn-src"><strong>Sources:</strong> ${d.data_note}</div>` : ''}
+      <div class="fn-src">AI-generated commentary for internal discussion only; figures computed from SEC filings. Not a rating, recommendation or investment advice.</div>
+    </div>` : ''}
+  </div>`;
+  document.getElementById('results-area').innerHTML = html.replace(/\s?\[(\d{1,2})\](?!\()/g,
+    (m, n) => notes.length >= +n ? `<sup class="fn"><a href="#fn-${n}">${n}</a></sup>` : '').replace(/\[\*\]/g, '');
+}
+
+function fmtShortDate(s) {
+  const d = s ? new Date(s + 'T12:00:00') : null;
+  return d && !isNaN(d) ? d.toLocaleDateString([], { month: 'short', day: 'numeric', year: '2-digit' }) : (s || '');
 }
 
 // ─── ISSUER LIBRARY ───
@@ -1474,6 +1724,15 @@ function pfRender(res) {
       </div>
     </div>
 
+    ${v.advisor_summary ? `
+    <div class="section-card pf-advisor">
+      <div class="section-title" style="justify-content:space-between">
+        <span>Advisor Summary · Credit Risk in Plain English</span>
+        <button class="pf-copy" onclick="pfCopyAdvisor(this)">Copy</button>
+      </div>
+      <div class="pf-advisor-text" id="pf-advisor-text">${escHtml(v.advisor_summary)}</div>
+    </div>` : ''}
+
     <div class="section-card">
       <div class="section-title" style="color:var(--red)">Top Portfolio Risks</div>
       <div class="pf-risks">
@@ -1538,6 +1797,11 @@ function pfRender(res) {
 }
 
 let pfRows = [];
+function pfCopyAdvisor(btn) {
+  const txt = document.getElementById('pf-advisor-text')?.innerText || '';
+  const done = () => { btn.textContent = 'Copied'; setTimeout(() => { btn.textContent = 'Copy'; }, 1500); };
+  if (navigator.clipboard) navigator.clipboard.writeText(txt).then(done).catch(() => {});
+}
 // Flag an issuer for the "Riskiest Issuers" section
 function pfIsRisky(r) {
   if (r.unknown) return true;
