@@ -735,6 +735,53 @@ sup.fn a { color: var(--gold); text-decoration: none; font-weight: 700; }
 .c-f-date { color: var(--text-dim); } .c-f-form { font-family: 'IBM Plex Mono', monospace; font-size: 11.5px; color: var(--gold); }
 .c-ra { font-size: 12.5px; color: var(--text-muted); padding: 5px 0; border-bottom: 1px solid var(--border-dim); }
 .c-ra span { font-weight: 700; font-size: 10px; margin-right: 6px; }
+
+.web-warn { background: rgba(248,113,113,0.12); border: 1px solid rgba(248,113,113,0.45); color: #fca5a5; border-radius: 10px; padding: 12px 16px; font-size: 14px; margin-bottom: 14px; }
+
+/* ─── PDF / PRINT LAYOUT ─── */
+#print-head { display: none; }
+.saved-actions { display: flex; gap: 8px; align-items: center; }
+@page { size: letter; margin: 0.45in; }
+@media print {
+  :root {
+    --bg: #ffffff; --surface: #ffffff; --surface-2: #f5f7fa; --surface-3: #eceff4;
+    --border: rgba(18,33,61,0.18); --border-dim: rgba(18,33,61,0.10);
+    --gold: #8a6630; --gold-light: #9a7540; --gold-dim: rgba(154,117,64,0.10);
+    --text: #12213D; --text-muted: #3f526e; --text-dim: #6b7c95;
+    --green: #15803d; --green-bg: rgba(22,163,74,0.08); --amber: #b45309; --amber-bg: rgba(217,119,6,0.08);
+    --red: #b91c1c; --red-bg: rgba(220,38,38,0.08);
+    color-scheme: light;
+  }
+  * { -webkit-print-color-adjust: exact; print-color-adjust: exact; box-shadow: none !important; }
+  html, body { background: #fff !important; font-size: 10.5pt; }
+  .header, .actions-banner, .input-card, .no-print, .pf-copy, .library-del, .library-overlay, .modal-overlay, .api-warn, .placeholder { display: none !important; }
+  body[data-print="issuer"] #mode-portfolio, body[data-print="portfolio"] #mode-issuer { display: none !important; }
+  .main { max-width: none !important; padding: 0 !important; margin: 0 !important; }
+  #print-head { display: flex; justify-content: space-between; align-items: baseline; border-bottom: 2px solid var(--gold); padding-bottom: 6px; margin-bottom: 12px; }
+  #print-head .ph-muni { font-family: Georgia, serif; font-weight: 700; font-size: 16pt; color: #12213D; }
+  #print-head .ph-radar { font-family: Georgia, serif; font-weight: 700; font-size: 16pt; color: var(--gold); }
+  #print-head .ph-sub, #print-head .ph-date { font-size: 8.5pt; color: var(--text-dim); }
+  .saved-bar { border: none !important; background: none !important; padding: 0 0 6px !important; font-size: 9pt !important; }
+  .credit-card, .pf-results { gap: 10px !important; }
+  .section-card, .card-header, .analyst-card, .data-note, .pf-issuer, .pf-risk, .c-spark, .news-item, .invest-cell, .metric-row, .rev-item, .c-table tr {
+    break-inside: avoid; page-break-inside: avoid; }
+  .section-card, .card-header, .analyst-card { background: #fff !important; border: 1px solid var(--border) !important; padding: 12px 14px !important; margin-bottom: 10px !important; }
+  .section-title { font-size: 9pt !important; margin-bottom: 8px !important; }
+  .issuer-name { font-size: 18pt !important; }
+  .issuer-description, .c-bul, .pi-bullets, .pf-advisor-text, .analyst-text, .str-risk-item, .news-detail, .c-text, .invest-rationale { font-size: 9.5pt !important; line-height: 1.45 !important; }
+  .c-table { font-size: 8.5pt !important; }
+  .c-table td, .c-table th { padding: 3px 6px !important; }
+  .c-scroll { overflow: visible !important; }
+  .c-sparks { grid-template-columns: repeat(3, 1fr) !important; }
+  .c-three { grid-template-columns: repeat(3, 1fr) !important; }
+  .two-col { grid-template-columns: 1fr 1fr !important; }
+  .pf-issuers { grid-template-columns: 1fr 1fr !important; }
+  .invest-grid { grid-template-columns: repeat(5, 1fr) !important; }
+  .rating-badge { background: #fff !important; }
+  a { color: inherit !important; text-decoration: none !important; }
+  .web-warn { background: #fef2f2 !important; color: #991b1b !important; border-color: #fca5a5 !important; }
+  .data-note, .fn-notes { background: #f8f9fb !important; color: var(--text-muted) !important; }
+}
 </style>
 
 <!-- no settings overlay -->
@@ -1024,6 +1071,7 @@ function renderCard(d, cusip) {
   const html = `
   <div class="credit-card">
     ${savedBar(d.library)}
+    ${d.web_warning ? `<div class="web-warn">⚠ ${escHtml(d.web_warning)}</div>` : ''}
 
     <!-- HEADER -->
     <div class="card-header">
@@ -1293,6 +1341,7 @@ function renderCorpCard(d, cusip) {
   const html = `
   <div class="credit-card corp-card">
     ${savedBar(d.library)}
+    ${d.web_warning ? `<div class="web-warn">⚠ ${escHtml(d.web_warning)}</div>` : ''}
 
     <div class="card-header">
       <div class="issuer-row">
@@ -1374,6 +1423,23 @@ function fmtShortDate(s) {
   return d && !isNaN(d) ? d.toLocaleDateString([], { month: 'short', day: 'numeric', year: '2-digit' }) : (s || '');
 }
 
+// ─── PDF EXPORT (browser "Save as PDF" with a print layout) ───
+function exportPdf(kind) {
+  const today = new Date().toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' });
+  const name = kind === 'portfolio' ? 'Portfolio Credit Scan'
+    : (document.querySelector('#results-area .issuer-name')?.innerText || 'Credit Report').trim();
+  const oldTitle = document.title;
+  // The browser uses the page title as the PDF file name
+  document.title = `MuniRadar - ${name.replace(/[\\/:*?"<>|]+/g, '')} - ${today}`;
+  document.body.dataset.print = kind;
+  let head = document.getElementById('print-head');
+  if (!head) { head = document.createElement('div'); head.id = 'print-head'; document.querySelector('main').prepend(head); }
+  head.innerHTML = `<div><span class="ph-muni">Muni</span><span class="ph-radar">Radar</span> <span class="ph-sub">AI Powered Credit Intel · The Tribeca Group at Morgan Stanley</span></div><div class="ph-date">${kind === 'portfolio' ? 'Portfolio credit scan' : 'Issuer credit report'} · exported ${today}</div>`;
+  const done = () => { document.title = oldTitle; delete document.body.dataset.print; window.removeEventListener('afterprint', done); };
+  window.addEventListener('afterprint', done);
+  setTimeout(() => window.print(), 50);
+}
+
 // ─── ISSUER LIBRARY ───
 let libraryItems = [];
 
@@ -1425,7 +1491,8 @@ async function openSaved(issuerId, cusip) {
 }
 
 function savedBar(lib) {
-  if (!lib) return '';
+  const pdfBtn = `<button class="btn-outline no-print" onclick="exportPdf('issuer')" title="Save this report as a PDF">Export PDF</button>`;
+  if (!lib) return `<div class="saved-bar no-print"><div></div>${pdfBtn}</div>`;
   const cusips = lib.cusips || [];
   return `
     <div class="saved-bar">
@@ -1434,7 +1501,7 @@ function savedBar(lib) {
         ${lib.viewing ? 'From' : 'Generated'} ${escHtml(fmtDate(lib.saved_at))}
         ${cusips.length ? `<div class="cusips">CUSIPs on file: ${cusips.map(escHtml).join(', ')}</div>` : ''}
       </div>
-      ${lib.viewing ? '<button class="btn-outline" onclick="pullNewFromSaved()">Pull new</button>' : ''}
+      <div class="saved-actions">${pdfBtn}${lib.viewing ? '<button class="btn-outline no-print" onclick="pullNewFromSaved()">Pull new</button>' : ''}</div>
     </div>`;
 }
 
@@ -1701,7 +1768,7 @@ function pfRender(res) {
   document.getElementById('pf-area').innerHTML = `
   <div class="pf-results">
     <div class="section-card">
-      <div class="section-title">Tribeca AI Analyst View · Portfolio Credit Risk</div>
+      <div class="section-title" style="justify-content:space-between"><span>Tribeca AI Analyst View · Portfolio Credit Risk</span><button class="btn-outline no-print" onclick="exportPdf('portfolio')">Export PDF</button></div>
       <div class="pf-summary">
         <div class="pf-rank">
           <div class="lbl">Conservativeness</div>
