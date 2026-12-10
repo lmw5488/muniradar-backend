@@ -25,7 +25,7 @@ app.add_middleware(
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 BRAVE_API_KEY     = os.environ.get("BRAVE_API_KEY", "")
 DEFAULT_MODEL     = os.environ.get("DEFAULT_MODEL", "claude-sonnet-5-5")
-BACKEND_VERSION   = "2026-12-10b (corp: EBITDA fallback, rating search, peers)"
+BACKEND_VERSION   = "2026-12-10d (corp: capital structure + maturity wall)"
 NAME_MODEL        = os.environ.get("NAME_MODEL", "claude-haiku-5-5")   # fast model for issuer-name expansion
 DB_PATH           = os.environ.get("MUNIRADAR_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "muniradar.db"))
 
@@ -81,7 +81,9 @@ FOOTNOTES — keep the body of the card clean. Never write caveats such as "not 
 - Write the value or statement plainly, then append a numbered marker in square brackets, e.g. "~60% [1]", "1.9x (FY2023) [2]", "Senior lien net revenues [3]".
 - If a value could not be found at all, write "N/A" plus a marker, e.g. "N/A [4]".
 - Put the explanation in the "footnotes" array: footnotes[0] is note [1], footnotes[1] is note [2], and so on. Number markers in order of first appearance, reuse a number when the same caveat applies to several items, and keep each footnote to one sentence.
-- If nothing needs a caveat, return "footnotes": []. Distinguish between bond types within an issuer (e.g. LADWP Power vs Water; LAUSD GO vs COPs). When live web data is provided in the prompt, prioritize it over your training data for recent developments."""
+- If nothing needs a caveat, return "footnotes": []. Distinguish between bond types within an issuer (e.g. LADWP Power vs Water; LAUSD GO vs COPs). When live web data is provided in the prompt, prioritize it over your training data for recent developments.
+
+FRESHNESS: today's date is given with the live web data. recent_developments must be the NEWEST items found, newest first, preferring the past 6 months; include nothing older than 12 months unless nothing newer exists. For key_metrics use the latest fiscal year or budget found in the live web data or report text, not older figures from memory. If no live web data was provided at all, say so in a footnote on every metric and in data_note."""
 
 
 # ── Bloomberg data fetch (synchronous, runs in thread pool) ──────────────────
@@ -357,6 +359,7 @@ def format_openfigi_data(figi: dict, cusip: str) -> str:
 
 # ── Web enrichment helpers ────────────────────────────────────────────────────
 
+BRAVE_STATUS = {"code": None, "at": None, "message": "", "ok": 0, "failed": 0}
 BRAVE_QPS    = float(os.environ.get("BRAVE_QPS", "1"))   # Brave free plan = 1 search/second; raise if on a paid plan
 _BRAVE_LOCK  = asyncio.Lock()
 _BRAVE_LAST  = [0.0]
@@ -392,8 +395,16 @@ async def brave_search(client: httpx.AsyncClient, query: str, count: int = 5,
             if resp.status_code != 429:
                 break
             await asyncio.sleep(1.1 + 0.4 * attempt)
+        BRAVE_STATUS.update(code=resp.status_code, at=now_iso())
         if resp.status_code != 200:
+            BRAVE_STATUS["failed"] += 1
+            try:
+                BRAVE_STATUS["message"] = str((resp.json().get("error") or {}).get("detail") or resp.text[:200])
+            except Exception:
+                BRAVE_STATUS["message"] = resp.text[:200]
             return []
+        BRAVE_STATUS["ok"] += 1
+        BRAVE_STATUS["message"] = ""
         data = resp.json()
         results = []
         def clean(t: str) -> str:   # strip <strong> tags and &#x27; style entities
@@ -407,7 +418,9 @@ async def brave_search(client: httpx.AsyncClient, query: str, count: int = 5,
                 "date":    r.get("page_age", "") or r.get("age", ""),
             })
         return results
-    except Exception:
+    except Exception as e:
+        BRAVE_STATUS.update(at=now_iso(), message=f"{type(e).__name__}: {e}"[:200])
+        BRAVE_STATUS["failed"] += 1
         return []
 
 
@@ -606,31 +619,37 @@ async def gather_web_data(cusip: str, issuer_name: str, include_ratings_search: 
             year          = datetime.now().year
             ratings_query = f"{search_name} Moody's S&P Fitch rating outlook upgrade downgrade affirmed"
             news_query    = f"{search_name} bonds news {year}"
+            latest_query  = f"{search_name} news"
             credit_query  = f"{search_name} annual comprehensive financial report budget {year - 1} {year}"
             # One search per agency (any date), so one agency's pages can't crowd out the others
             moodys_query  = f"{search_name} Moody's rating outlook"
             sp_query      = f"{search_name} S&P Global Ratings rating outlook"
             fitch_query   = f"{search_name} Fitch Ratings rating outlook"
-            tasks = [
+            coros = [
                 brave_search(client, ratings_query, count=6 if include_ratings_search else 5, freshness="py"),
                 brave_search(client, news_query,    count=5, freshness="py"),
-                brave_search(client, credit_query,  count=4),
+                brave_search(client, credit_query,  count=4, freshness="py"),
                 emma_trade_data(client, cusip),
                 brave_search(client, moodys_query,  count=4),
                 brave_search(client, sp_query,      count=4),
                 brave_search(client, fitch_query,   count=4),
+                brave_search(client, latest_query,  count=6, freshness="pm"),
             ]
-            return await asyncio.gather(*tasks, return_exceptions=True)
+            tasks = [asyncio.ensure_future(c) for c in coros]
+            # Keep whatever finished in time rather than dropping everything on a timeout
+            await asyncio.wait(tasks, timeout=40.0)
+            out = []
+            for t in tasks:
+                if t.done() and not t.cancelled() and t.exception() is None:
+                    out.append(t.result())
+                else:
+                    t.cancel()
+                    out.append(None)
+            return out
 
-    try:
-        results = await asyncio.wait_for(_fetch_all(), timeout=25.0)
-    except asyncio.TimeoutError:
-        return ""
-
-    ratings_results, news_results, credit_results, emma_trades, moodys_results, sp_results, fitch_results = [
-        r if not isinstance(r, Exception) else ("" if i == 3 else [])
-        for i, r in enumerate(results)
-    ]
+    results = await _fetch_all()
+    (ratings_results, news_results, credit_results, emma_trades, moodys_results, sp_results, fitch_results,
+     latest_results) = [r if r is not None else ("" if i == 3 else []) for i, r in enumerate(results)]
 
     sections = []
     if emma_trades:
@@ -641,6 +660,7 @@ async def gather_web_data(cusip: str, issuer_name: str, include_ratings_search: 
         format_search_results(moodys_results,  "Web (any date): Moody's rating references"),
         format_search_results(sp_results,      "Web (any date): S&P rating references"),
         format_search_results(fitch_results,   "Web (any date): Fitch rating references"),
+        format_search_results(latest_results,  "LATEST web (past month): headlines"),
         format_search_results(news_results,    "Recent web (past 12 months): news & developments"),
         format_search_results(credit_results,  "Recent web: credit & financial"),
     ]:
@@ -911,7 +931,17 @@ def health():
         "bloomberg": "preferred (OpenFIGI, then EMMA fallback active)",
         "version": BACKEND_VERSION,
         "model": DEFAULT_MODEL,
+        "web_search_last": BRAVE_STATUS,
     }
+
+
+@app.get("/api/diag/search")
+async def diag_search():
+    """Run one live web search and report whether the search service is answering."""
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        res = await brave_search(client, "municipal bond rating news", count=3, freshness="pw")
+    return {"working": bool(res), "results": len(res), "status": BRAVE_STATUS,
+            "sample": [r["title"] for r in res][:3]}
 
 
 @app.post("/api/credit-intel")
@@ -1021,6 +1051,9 @@ async def credit_intel(req: CreditIntelRequest):
         raise HTTPException(status_code=500, detail=f"JSON parse error: {e}")
 
     intel["overall_recommendation"] = normalize_rec(intel.get("overall_recommendation")) or intel.get("overall_recommendation")
+    if not web_data.strip():
+        intel["web_warning"] = ("Live web search returned no results for this report, so ratings, metrics and news may be "
+                                "out of date (from the AI's background knowledge). Re-run once web search is working.")
 
     # ── Save to the issuer library (replaces any older report for this issuer) ──
     if data_source != "none":
@@ -1388,7 +1421,7 @@ def portfolio_status(job_id: str):
 
 _ACTIONS_CACHE = {"at": 0.0, "items": []}
 _ACTIONS_LOCK  = asyncio.Lock()
-ACTIONS_TTL    = 3 * 3600
+ACTIONS_TTL    = 6 * 3600   # refreshed on demand when stale (served instantly from the saved list meanwhile)
 ACTIONS_FILE   = os.path.join(os.path.dirname(DB_PATH), "rating_actions.json")   # last good list, survives restarts
 
 try:
@@ -1492,19 +1525,6 @@ async def refresh_rating_actions():
 def _actions_stale() -> bool:
     ttl = ACTIONS_TTL if _ACTIONS_CACHE["items"] else 30 * 60   # retry sooner if the last attempt came back empty
     return time.time() - _ACTIONS_CACHE["at"] > ttl
-
-
-async def _actions_loop():
-    # Keep the banner list fresh in the background so page loads never wait on it
-    while True:
-        if _actions_stale():
-            await refresh_rating_actions()
-        await asyncio.sleep(10 * 60)
-
-
-@app.on_event("startup")
-async def _start_actions_loop():
-    asyncio.create_task(_actions_loop())
 
 
 @app.get("/api/rating-actions")
@@ -1816,7 +1836,35 @@ def parse_financials(facts: dict, years: int = 4) -> dict:
 
     for i, c in enumerate(cols):
         _ratios(c, cols[i - 1] if i and cols[i - 1]["kind"] == "FY" and c["kind"] == "FY" else None)
-    return {"entity": facts.get("entityName", ""), "columns": cols}
+    return {"entity": facts.get("entityName", ""), "columns": cols, "maturities": parse_maturities(facts)}
+
+
+_MATURITY_CONCEPTS = [
+    ("y1", ["LongTermDebtMaturitiesRepaymentsOfPrincipalInNextTwelveMonths"]),
+    ("y2", ["LongTermDebtMaturitiesRepaymentsOfPrincipalInYearTwo"]),
+    ("y3", ["LongTermDebtMaturitiesRepaymentsOfPrincipalInYearThree"]),
+    ("y4", ["LongTermDebtMaturitiesRepaymentsOfPrincipalInYearFour"]),
+    ("y5", ["LongTermDebtMaturitiesRepaymentsOfPrincipalInYearFive"]),
+    ("after", ["LongTermDebtMaturitiesRepaymentsOfPrincipalAfterYearFive"]),
+]
+
+
+def parse_maturities(facts: dict) -> dict:
+    """Debt principal due by year, from the latest annual report's maturity schedule (XBRL)."""
+    series = {k: _collect(facts, names, True) for k, names in _MATURITY_CONCEPTS}
+    ends = [e for s, e, v in series["y1"]] or [e for s, e, v in series["y2"]]
+    if not ends:
+        return {}
+    as_of = max(ends)
+    out = {"as_of": as_of, "buckets": []}
+    base_year = _d(as_of).year
+    for i, (k, _) in enumerate(_MATURITY_CONCEPTS):
+        val = next((v for s, e, v in reversed(series[k]) if e == as_of), None)
+        label = f"After {base_year + 5}" if k == "after" else str(base_year + i + 1)
+        out["buckets"].append({"label": label, "amount": val})
+    if all(b["amount"] is None for b in out["buckets"]):
+        return {}
+    return out
 
 
 def _div(a, b):
@@ -1893,9 +1941,184 @@ async def sec_recent_filings(client: httpx.AsyncClient, cik: int, days: int = 18
                     "url": f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accn}/{r['primaryDocument'][i]}"})
         if len(out) >= 14:
             break
-    return {"sic": sub.get("sicDescription", ""), "name": sub.get("name", ""), "tickers": sub.get("tickers", []),
+    latest_periodic = None
+    for i, form in enumerate(r.get("form", [])):
+        if form in ("10-Q", "10-K", "10-K/A", "10-Q/A"):
+            accn = r["accessionNumber"][i].replace("-", "")
+            latest_periodic = {"form": form, "date": r["filingDate"][i], "period": (r.get("reportDate") or [""] * (i + 1))[i],
+                               "url": f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accn}/{r['primaryDocument'][i]}"}
+            break
+    return {"latest_periodic": latest_periodic,
+            "sic": sub.get("sicDescription", ""), "name": sub.get("name", ""), "tickers": sub.get("tickers", []),
             "state": (sub.get("addresses") or {}).get("business", {}).get("stateOrCountry", ""),
             "fy_end": sub.get("fiscalYearEnd", ""), "filings": out}
+
+
+_DEBT_WORDS = re.compile(r"senior notes|senior secured|term loan|revolving credit|credit agreement|credit facility|"
+                         r"notes due|debentures|indenture|asset-based|ABL|second lien|first lien|convertible|"
+                         r"commercial paper|SOFR|unsecured notes|subordinated", re.I)
+
+
+def find_debt_section(text: str, width: int = 22000) -> str:
+    """Pick the stretch of the filing that reads most like the debt footnote."""
+    if not text:
+        return ""
+    best, best_i = -1, 0
+    step = 3000
+    for i in range(0, max(1, len(text) - width // 2), step):
+        chunk = text[i:i + width]
+        score = len(_DEBT_WORDS.findall(chunk)) * 3 + len(re.findall(r"due\s+20\d\d", chunk, re.I)) * 4 \
+            + len(re.findall(r"\d\.\d{2,3}\s?%", chunk))
+        if re.search(r"\b(long-term debt|debt and credit|borrowings|financing arrangements|indebtedness)\b", chunk[:2500], re.I):
+            score += 25
+        if score > best:
+            best, best_i = score, i
+    return text[best_i:best_i + width]
+
+
+async def sec_filing_text(client: httpx.AsyncClient, url: str) -> str:
+    async with _SEC_SEM:
+        try:
+            r = await client.get(url, headers=SEC_HEADERS, timeout=45.0, follow_redirects=True)
+        except Exception:
+            return ""
+    if r.status_code != 200 or len(r.content) > 40_000_000:
+        return ""
+    return _html_to_text(r.text)
+
+
+CAP_SYSTEM = """You extract a company's debt capital structure from its SEC filing text. Return ONLY JSON. Use only what the text says; never invent instruments or amounts."""
+
+CAP_PROMPT = """From this excerpt of {name}'s {form} (period ending {period}), list every debt instrument outstanding at the period end.
+
+Return {{"as_of": "YYYY-MM-DD", "units_note": "what units the table used",
+ "tranches": [{{"instrument": "e.g. 5.25% Senior Notes due 2031 / Term Loan B / Revolving credit facility",
+   "issuer_entity": "issuing entity if stated, else parent",
+   "ranking": "secured_1l | secured_2l | secured_abl | unsecured | subordinated | other",
+   "rate": "coupon or spread, e.g. 5.25% or SOFR+2.50%",
+   "maturity": "YYYY or YYYY-MM-DD",
+   "amount_mm": 1234.5,
+   "facility_size_mm": null, "available_mm": null}}],
+ "revolver_note": "one sentence on revolver / ABL size, drawn and availability if stated",
+ "other_debt_mm": null}}
+
+Rules: amount_mm = principal outstanding in USD MILLIONS (convert thousands -> millions). For revolvers/ABLs put the
+commitment in facility_size_mm, the drawn amount in amount_mm (0 if undrawn) and availability in available_mm if stated.
+Use principal (face) amounts, not net of discounts, when both are shown. Leave finance leases, unamortized discounts and
+debt issuance costs out of tranches (put finance leases and other small items in other_debt_mm). If a ranking is not
+stated, notes are usually unsecured and bank term loans usually first-lien secured — pick that but only if the text
+does not say otherwise.
+
+TEXT:
+{text}"""
+
+_RANK_ORDER = {"secured_abl": 0, "secured_1l": 1, "secured_2l": 2, "unsecured": 3, "subordinated": 4, "other": 5}
+_RANK_LABEL = {"secured_abl": "Secured (ABL)", "secured_1l": "First-lien secured", "secured_2l": "Second-lien secured",
+               "unsecured": "Senior unsecured", "subordinated": "Subordinated", "other": "Other"}
+
+
+async def build_cap_structure(client: httpx.AsyncClient, name: str, periodic: Optional[dict], fin: dict,
+                              terms: dict, model: str) -> dict:
+    if not periodic:
+        return {}
+    text = await sec_filing_text(client, periodic["url"])
+    section = find_debt_section(text)
+    if len(section) < 1500:
+        return {}
+    try:
+        res = await claude_json(CAP_SYSTEM, CAP_PROMPT.format(name=name, form=periodic["form"], period=periodic.get("period") or "n/a",
+                                                             text=section), max_tokens=8000, model=model)
+    except Exception:
+        return {}
+    tr = [t for t in (res.get("tranches") or []) if isinstance(t, dict) and t.get("instrument")]
+    if not tr:
+        return {}
+    for t in tr:
+        t["ranking"] = t.get("ranking") if t.get("ranking") in _RANK_ORDER else "other"
+        for k in ("amount_mm", "facility_size_mm", "available_mm"):
+            try:
+                t[k] = None if t.get(k) in (None, "") else float(t[k])
+            except (TypeError, ValueError):
+                t[k] = None
+    tr.sort(key=lambda t: (_RANK_ORDER[t["ranking"]], str(t.get("maturity") or "")))
+
+    # Which tranche is this bond? match coupon + maturity year
+    cpn = _cpn_float(terms.get("coupon"))
+    myr = (terms.get("maturity") or "")[-4:]
+    for t in tr:
+        rate = _cpn_float(t.get("rate"))
+        t["this_bond"] = bool(cpn is not None and rate is not None and myr and myr in str(t.get("maturity") or "")
+                              and abs(rate - cpn) < 0.01)
+
+    matches = [t for t in tr if t["this_bond"]]
+    for t in tr:
+        t["match"] = ("this" if len(matches) == 1 else "possible") if t["this_bond"] else ""
+
+    col = _latest_col(fin)
+    ebitda = col.get("ebitda") if (col.get("ebitda") or 0) > 0 else None
+    cash = col.get("cash_liq")
+    layers, cum = [], 0.0
+    for rank in sorted({t["ranking"] for t in tr}, key=lambda r: _RANK_ORDER[r]):
+        amt = sum((t.get("amount_mm") or 0) for t in tr if t["ranking"] == rank) * 1e6
+        cum += amt
+        layers.append({"ranking": rank, "label": _RANK_LABEL[rank], "amount": amt, "cumulative": cum,
+                       "cum_leverage": (cum / ebitda) if ebitda else None})
+    other = (res.get("other_debt_mm") or 0) * 1e6 if isinstance(res.get("other_debt_mm"), (int, float)) else 0
+    total = cum + other
+    xbrl_total = col.get("total_debt")
+    revolver_avail = sum((t.get("available_mm") or 0) for t in tr) * 1e6 or None
+    if not revolver_avail:
+        revolver_avail = sum(max(0.0, (t.get("facility_size_mm") or 0) - (t.get("amount_mm") or 0))
+                             for t in tr if t.get("facility_size_mm")) * 1e6 or None
+    return {
+        "as_of": res.get("as_of") or periodic.get("period"), "source_form": periodic["form"], "source_url": periodic["url"],
+        "source_date": periodic["date"], "units_note": res.get("units_note", ""), "tranches": tr, "layers": layers,
+        "other_debt": other or None, "total": total, "xbrl_total": xbrl_total,
+        "reconciles": (abs(total - xbrl_total) / xbrl_total <= 0.10) if xbrl_total else None,
+        "ebitda": ebitda, "ebitda_period": col.get("label"), "cash": cash,
+        "net_leverage": ((total - (cash or 0)) / ebitda) if ebitda else None,
+        "revolver_available": revolver_avail, "revolver_note": res.get("revolver_note", ""),
+        "liquidity": ((cash or 0) + (revolver_avail or 0)) or None,
+    }
+
+
+def _cpn_float(x) -> Optional[float]:
+    """'5.25%' / '5 1/4' / '5.25' -> 5.25 ; spreads like 'SOFR+2.50%' -> None."""
+    s = str(x or "").strip()
+    if not s or re.search(r"sofr|libor|prime|base|floating|\+", s, re.I):
+        return None
+    m = re.match(r"\s*(\d+(?:\.\d+)?)(?:\s+(\d)/(\d))?", s)
+    if not m:
+        return None
+    v = float(m.group(1))
+    if m.group(2):
+        v += int(m.group(2)) / int(m.group(3))
+    return v
+
+
+def cap_text(cap: dict) -> str:
+    if not cap:
+        return ""
+    lines = [f"## Capital structure from the {cap['source_form']} filed {cap['source_date']} (as of {cap.get('as_of')}) — authoritative"]
+    for t in cap["tranches"]:
+        lines.append(f"- {_RANK_LABEL[t['ranking']]}: {t['instrument']} | {t.get('rate') or ''} | due {t.get('maturity') or 'n/a'} | "
+                     f"{_fmt_money((t.get('amount_mm') or 0) * 1e6)}"
+                     + (f" (facility {_fmt_money(t['facility_size_mm'] * 1e6)})" if t.get("facility_size_mm") else "")
+                     + (" <- THIS BOND" if t.get("match") == "this" else " <- possibly this bond (same coupon/maturity as another tranche)" if t.get("match") == "possible" else ""))
+    for l in cap["layers"]:
+        lines.append(f"Through {l['label']}: {_fmt_money(l['cumulative'])} = {_fmt_x(l['cum_leverage'])} {cap.get('ebitda_period')} EBITDA")
+    lines.append(f"Total {_fmt_money(cap['total'])}; net leverage {_fmt_x(cap.get('net_leverage'))}; liquidity "
+                 f"(cash + undrawn revolver) {_fmt_money(cap.get('liquidity'))}. {cap.get('revolver_note') or ''}")
+    if cap.get("reconciles") is False:
+        lines.append(f"NOTE: tranche total {_fmt_money(cap['total'])} differs from XBRL total debt {_fmt_money(cap['xbrl_total'])} by more than 10% — footnote this.")
+    return "\n".join(lines)
+
+
+def maturities_text(m: dict) -> str:
+    if not m:
+        return ""
+    return (f"## Debt maturity schedule (XBRL, as of {m['as_of']})\n"
+            + " | ".join(f"{b['label']}: {_fmt_money(b['amount'])}" for b in m["buckets"]))
 
 
 def _latest_col(fin: dict) -> dict:
@@ -2006,7 +2229,8 @@ Return ONLY JSON:
   "balance_sheet": ["2-4 bullets on debt, liquidity, leverage and capital structure changes across periods"],
   "cash_flow": ["2-4 bullets on operating cash flow, capex, free cash flow and shareholder returns vs debt reduction"],
   "peer_comparison": ["2-3 bullets positioning the company vs the peer table (leverage, margins, coverage, scale), naming peers"],
-  "liquidity_and_maturities": "1-2 sentences on liquidity sources and the debt maturity profile, from the evidence (footnote if not found)",
+  "liquidity_and_maturities": "2-3 sentences: liquidity (cash + undrawn revolver, from the capital structure section) vs near-term maturities from the maturity schedule; name the next big maturity year (footnote if not found)",
+  "cap_structure_notes": ["2-3 bullets: where THIS bond ranks and how much debt sits ahead of it (cumulative leverage through each layer), secured vs unsecured mix, notable structural features (subsidiary issuers, springing maturities, convertibles). Use the capital structure section's figures"],
   "recent_developments": [{"date": "Mon YYYY", "headline": "Short factual headline", "impact": "positive | negative | neutral", "detail": "1-2 sentences"}],
   "credit_strengths": ["3 specific strengths with figures"],
   "credit_risks": ["3-4 specific risks with figures: leverage trend, event risk (M&A, buybacks), cyclicality, refinancing, litigation"],
@@ -2067,7 +2291,14 @@ async def corp_report(cusip: str, figi: dict, model: str) -> dict:
                     + format_search_results(rf, "Fitch rating evidence") + format_search_results(news, "Recent news (past month)")
                     + format_search_results(debt, "Debt / M&A / rating news (past year)") + (texts or ""))
 
-        comps, web = await asyncio.gather(peers_task(), web_task())
+        async def cap_task():
+            try:
+                return await asyncio.wait_for(build_cap_structure(client, name, subs.get("latest_periodic"), fin, terms, model),
+                                              timeout=90.0)
+            except Exception:
+                return {}
+
+        comps, web, cap = await asyncio.gather(peers_task(), web_task(), cap_task())
 
     if not fin.get("columns"):
         fin = {"columns": []}
@@ -2080,14 +2311,21 @@ async def corp_report(cusip: str, figi: dict, model: str) -> dict:
               + (corp_tables_text(fin, comps, med) if fin["columns"] else
                  "## Financials\nNo SEC XBRL financials were found for this issuer (private, foreign or subsidiary issuer). "
                  "Use web evidence and footnote every figure.")
+              + ("\n\n" + maturities_text(fin.get("maturities") or {}) if fin.get("maturities") else "")
+              + ("\n\n" + cap_text(cap) if cap else "\n\n## Capital structure\nNot extracted from filings — footnote anything said about it.")
               + (f"\n\n## Recent SEC filings (last 180 days)\n{filings_txt}" if filings_txt else "")
               + f"\n\n{web}")
     intel = await claude_json(CORP_SYSTEM, prompt, max_tokens=16000, model=model)
+    if not web.strip():
+        intel["web_warning"] = ("Live web search returned no results, so ratings and news may be missing or out of date. "
+                                "SEC financials are unaffected. Re-run once web search is working.")
 
     intel["kind"] = "corp"
     intel["bond_terms"] = terms
     intel["financials"] = fin["columns"]
     intel["comps"] = comps
+    intel["cap_structure"] = cap or {}
+    intel["maturities"] = fin.get("maturities") or {}
     intel["comps_median"] = med
     intel["filings"] = subs.get("filings", [])
     intel["sec_cik"] = cik

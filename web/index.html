@@ -782,6 +782,26 @@ sup.fn a { color: var(--gold); text-decoration: none; font-weight: 700; }
   .web-warn { background: #fef2f2 !important; color: #991b1b !important; border-color: #fca5a5 !important; }
   .data-note, .fn-notes { background: #f8f9fb !important; color: var(--text-muted) !important; }
 }
+
+/* capital structure + maturities */
+.c-liq { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 12px; }
+.c-liq div { background: var(--surface-2); border: 1px solid var(--border-dim); border-radius: 8px; padding: 10px 12px; display: flex; flex-direction: column; }
+.c-liq span { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--text-dim); }
+.c-liq strong { font-size: 18px; margin-top: 2px; }
+.c-mat { display: flex; align-items: flex-end; gap: 12px; margin-top: 18px; padding: 0 4px; }
+.c-mat-col { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: flex-end; }
+.c-mat-bar { width: 70%; max-width: 70px; background: var(--gold); border-radius: 4px 4px 0 0; }
+.c-mat-bar.over { background: var(--red); }
+.c-mat-val { font-size: 12px; color: var(--text-muted); margin-bottom: 4px; }
+.c-mat-lbl { font-size: 12px; color: var(--text-dim); padding-top: 6px; border-top: 1px solid var(--border); width: 100%; text-align: center; }
+.c-cap td:first-child { white-space: normal; color: var(--text); }
+.c-cap .c-sub { font-size: 11px; color: var(--text-dim); }
+.c-cap .c-layer td { color: var(--gold); font-weight: 600; border-bottom: 1px solid var(--border); background: rgba(201,169,110,0.05); }
+.c-cap .c-total td { font-weight: 700; color: var(--text); border-top: 1px solid var(--border); }
+.c-cap .c-this td { background: rgba(74,222,128,0.07); }
+.c-this-tag { font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--green); border: 1px solid var(--green); border-radius: 4px; padding: 1px 5px; margin-left: 6px; }
+.c-legend a { color: var(--gold); }
+@media print { .c-liq { grid-template-columns: repeat(4, 1fr) !important; } }
 </style>
 
 <!-- no settings overlay -->
@@ -1338,6 +1358,51 @@ function renderCorpCard(d, cusip) {
       <span class="c-f-date">${escHtml(fmtShortDate(f.date))}</span><span class="c-f-form">${escHtml(f.form)}</span><span>${escHtml(f.desc)}</span></a>`).join('')
     : '<div class="c-empty">No SEC filings in the last 6 months.</div>';
 
+  // Maturity wall (XBRL schedule)
+  const mat = d.maturities || {};
+  const mb = (mat.buckets || []).filter(x => x.amount != null);
+  const mMax = Math.max(1, ...mb.map(x => x.amount));
+  const cap = d.cap_structure || {};
+  const liq = cap.liquidity;
+  const matWall = mb.length ? `
+    <div class="c-mat">${mb.map(x => `
+      <div class="c-mat-col" title="${escHtml(x.label)}: ${cMoney(x.amount)}">
+        <div class="c-mat-val">${cMoney(x.amount)}</div>
+        <div class="c-mat-bar${liq && x.amount > liq ? ' over' : ''}" style="height:${Math.max(2, Math.round(x.amount / mMax * 110))}px"></div>
+        <div class="c-mat-lbl">${escHtml(x.label)}</div></div>`).join('')}</div>
+    <div class="c-legend">Debt principal due by year, from the ${escHtml((mat.as_of || '').slice(0, 4))} annual report (SEC XBRL)${liq ? ` · <span class="c-down">■</span> exceeds current liquidity of ${cMoney(liq)}` : ''}</div>` : '';
+  const liqTiles = cap.tranches ? `<div class="c-liq">
+      <div><span>Cash &amp; ST investments</span><strong>${cMoney(cap.cash)}</strong></div>
+      <div><span>Undrawn revolver</span><strong>${cMoney(cap.revolver_available)}</strong></div>
+      <div><span>Total liquidity</span><strong>${cMoney(cap.liquidity)}</strong></div>
+      <div><span>Due next year</span><strong>${cMoney(mb[0] && mb[0].amount)}</strong></div></div>` : '';
+
+  // Capital structure table
+  const capSection = cap.tranches && cap.tranches.length ? (() => {
+    const RL = { secured_abl: 'Secured (ABL)', secured_1l: 'First-lien secured', secured_2l: 'Second-lien secured', unsecured: 'Senior unsecured', subordinated: 'Subordinated', other: 'Other' };
+    const rows = [];
+    (cap.layers || []).forEach(layer => {
+      cap.tranches.filter(x => x.ranking === layer.ranking).forEach(x => rows.push(`
+        <tr class="${x.match ? 'c-this' : ''}"><td>${escHtml(x.instrument)}${x.match === 'this' ? ' <span class="c-this-tag">This bond</span>' : x.match === 'possible' ? ' <span class="c-this-tag">Possible match</span>' : ''}
+          ${x.issuer_entity && !/^parent$/i.test(x.issuer_entity) && normCo(x.issuer_entity) !== normCo(i.name) ? `<div class="c-sub">${escHtml(x.issuer_entity)}</div>` : ''}</td>
+          <td>${escHtml(x.rate && !/not stated/i.test(x.rate) ? x.rate : '—')}</td><td>${escHtml(String(x.maturity || '—'))}</td>
+          <td>${x.facility_size_mm ? cMoney(x.facility_size_mm * 1e6) : ''}</td><td>${cMoney((x.amount_mm || 0) * 1e6)}</td><td></td></tr>`));
+      rows.push(`<tr class="c-layer"><td colspan="4">Through ${escHtml(RL[layer.ranking] || layer.label)}</td><td>${cMoney(layer.cumulative)}</td><td>${cX(layer.cum_leverage)}</td></tr>`);
+    });
+    if (cap.other_debt) rows.push(`<tr><td>Finance leases &amp; other</td><td></td><td></td><td></td><td>${cMoney(cap.other_debt)}</td><td></td></tr>`);
+    return `<div class="section-card"><div class="section-title">Capital Structure</div>
+      <div class="c-scroll"><table class="c-table c-cap">
+        <thead><tr><th>Instrument</th><th>Coupon / spread</th><th>Maturity</th><th>Facility</th><th>Outstanding</th><th>Cum. leverage</th></tr></thead>
+        <tbody>${rows.join('')}
+          <tr class="c-total"><td colspan="4">Total debt</td><td>${cMoney(cap.total)}</td><td>${cX(cap.ebitda ? cap.total / cap.ebitda : null)}</td></tr>
+          <tr><td colspan="4">Less cash &amp; ST investments</td><td>${cMoney(cap.cash != null ? -cap.cash : null)}</td><td></td></tr>
+          <tr class="c-total"><td colspan="4">Net debt</td><td>${cMoney(cap.cash != null ? cap.total - cap.cash : null)}</td><td>${cX(cap.net_leverage)}</td></tr>
+        </tbody></table></div>
+      <div class="c-legend">Leverage = cumulative debt ÷ ${escHtml(cap.ebitda_period || '')} EBITDA · as of ${escHtml(cap.as_of || '')}, from the <a href="${escHtml(cap.source_url || '#')}" target="_blank" rel="noopener">${escHtml(cap.source_form || '')} filed ${escHtml(cap.source_date || '')}</a> (debt footnote read by AI)${cap.reconciles === false ? ` · <span class="c-down">Tranche total ${cMoney(cap.total)} differs from reported total debt ${cMoney(cap.xbrl_total)} — check the filing</span>` : ''}</div>
+      ${(d.cap_structure_notes || []).length ? `<div style="margin-top:12px">${bullets(d.cap_structure_notes)}</div>` : ''}
+    </div>`;
+  })() : ((d.cap_structure_notes || []).length ? `<div class="section-card"><div class="section-title">Capital Structure</div>${bullets(d.cap_structure_notes)}</div>` : '');
+
   const html = `
   <div class="credit-card corp-card">
     ${savedBar(d.library)}
@@ -1370,6 +1435,11 @@ function renderCorpCard(d, cusip) {
 
     ${(d.key_takeaways || []).length ? `<div class="section-card c-take"><div class="section-title">Key Credit Takeaways</div>${bullets(d.key_takeaways)}</div>` : ''}
 
+    <div class="two-col">
+      <div class="section-card"><div class="section-title" style="color:var(--green)">Credit Strengths</div>${bullets(d.credit_strengths)}</div>
+      <div class="section-card"><div class="section-title" style="color:var(--red)">Credit Risks</div>${bullets(d.credit_risks)}</div>
+    </div>
+
     ${sparks ? `<div class="section-card"><div class="section-title">Trends</div>${sparks}</div>` : ''}
 
     <div class="section-card"><div class="section-title">Financial Summary</div>${finTable}</div>
@@ -1382,12 +1452,12 @@ function renderCorpCard(d, cusip) {
 
     <div class="section-card"><div class="section-title">Peer Comparison</div>${compTable}${(d.peer_comparison || []).length ? `<div style="margin-top:14px">${bullets(d.peer_comparison)}</div>` : ''}</div>
 
-    ${d.liquidity_and_maturities ? `<div class="section-card"><div class="section-title">Liquidity &amp; Maturities</div><div class="c-text">${d.liquidity_and_maturities}</div></div>` : ''}
+    ${(d.liquidity_and_maturities || matWall) ? `<div class="section-card"><div class="section-title">Liquidity &amp; Maturities</div>
+      ${liqTiles}
+      ${d.liquidity_and_maturities ? `<div class="c-text">${d.liquidity_and_maturities}</div>` : ''}
+      ${matWall}</div>` : ''}
 
-    <div class="two-col">
-      <div class="section-card"><div class="section-title" style="color:var(--green)">Credit Strengths</div>${bullets(d.credit_strengths)}</div>
-      <div class="section-card"><div class="section-title" style="color:var(--red)">Credit Risks</div>${bullets(d.credit_risks)}</div>
-    </div>
+    ${capSection}
 
     <div class="two-col">
       <div class="section-card">
@@ -1416,6 +1486,11 @@ function renderCorpCard(d, cusip) {
   </div>`;
   document.getElementById('results-area').innerHTML = html.replace(/\s?\[(\d{1,2})\](?!\()/g,
     (m, n) => notes.length >= +n ? `<sup class="fn"><a href="#fn-${n}">${n}</a></sup>` : '').replace(/\[\*\]/g, '');
+}
+
+function normCo(s) {
+  return String(s || '').toUpperCase().replace(/[^A-Z0-9 ]/g, ' ')
+    .replace(/\b(THE|INC|INCORPORATED|CORP|CORPORATION|CO|COMPANY|LLC|LP|LTD|PLC|HOLDINGS?)\b/g, ' ').replace(/\s+/g, ' ').trim();
 }
 
 function fmtShortDate(s) {
