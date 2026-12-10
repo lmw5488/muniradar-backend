@@ -1255,7 +1255,7 @@ function renderCorpCard(d, cusip) {
             return `<td class="${cTrendClass(c[row[1]], prev && prev[row[1]], row[3])} ${c.kind === 'LTM' ? 'c-ltm' : ''}">${row[2](c[row[1]])}</td>`;
           }).join('')}</tr>`).join('')}
       </tbody></table></div>
-    <div class="c-legend"><span class="c-up">■</span> improved vs prior column &nbsp; <span class="c-down">■</span> weakened &nbsp;·&nbsp; EBITDA = operating income + D&amp;A · LTM = last twelve months · Source: SEC filings (XBRL)</div>`
+    <div class="c-legend"><span class="c-up">■</span> improved vs prior column &nbsp; <span class="c-down">■</span> weakened &nbsp;·&nbsp; ${cols.some(c => c.ebitda_method === 'pretax') ? 'EBITDA = pre-tax income + interest + D&amp;A + impairments (company reports no operating-income line)' : 'EBITDA = operating income + D&amp;A'} · LTM = last twelve months · Source: SEC filings (XBRL)</div>`
     : '<div class="c-empty">No SEC financial statements found for this issuer[*].</div>';
 
   // Trend sparklines

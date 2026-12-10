@@ -25,7 +25,7 @@ app.add_middleware(
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 BRAVE_API_KEY     = os.environ.get("BRAVE_API_KEY", "")
 DEFAULT_MODEL     = os.environ.get("DEFAULT_MODEL", "claude-sonnet-5-5")
-BACKEND_VERSION   = "2026-12-10a (corporate bond reports)"
+BACKEND_VERSION   = "2026-12-10b (corp: EBITDA fallback, rating search, peers)"
 NAME_MODEL        = os.environ.get("NAME_MODEL", "claude-haiku-5-5")   # fast model for issuer-name expansion
 DB_PATH           = os.environ.get("MUNIRADAR_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "muniradar.db"))
 
@@ -1587,6 +1587,11 @@ CORP_CONCEPTS = {
                    "RevenueFromContractWithCustomerIncludingAssessedTax", "SalesRevenueNet", "SalesRevenueGoodsNet",
                    "RevenuesNetOfInterestExpense"],
     "op_income":  ["OperatingIncomeLoss"],
+    "pretax":     ["IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
+                   "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments",
+                   "IncomeLossFromContinuingOperationsBeforeIncomeTaxesDomestic"],
+    "impairment": ["GoodwillImpairmentLoss", "AssetImpairmentCharges", "ImpairmentOfLongLivedAssetsHeldForUse",
+                   "GoodwillAndIntangibleAssetImpairment"],
     "net_income": ["NetIncomeLoss", "ProfitLoss", "NetIncomeLossAvailableToCommonStockholdersBasic"],
     "da":         ["DepreciationDepletionAndAmortization", "DepreciationAmortizationAndAccretionNet",
                    "DepreciationAndAmortization", "Depreciation"],
@@ -1748,7 +1753,7 @@ def parse_financials(facts: dict, years: int = 4) -> dict:
     inst  = {k: _collect(facts, v, True) for k, v in CORP_CONCEPTS.items() if k in _INSTANT_KEYS}
 
     # fiscal-year ends: use revenue (or op income / CFO) annual periods
-    base = flows["revenue"] or flows["op_income"] or flows["cfo"] or flows["net_income"]
+    base = flows["revenue"] or flows["op_income"] or flows["pretax"] or flows["cfo"] or flows["net_income"]
     annual_ends = sorted({e for s, e, v in base if 340 <= _days(s, e) <= 380})
     annual_ends = annual_ends[-years:]
     if not annual_ends:
@@ -1802,7 +1807,7 @@ def parse_financials(facts: dict, years: int = 4) -> dict:
         ltm[k] = v
         if end and (ltm_end is None or end > ltm_end):
             ltm_end = end
-    if ltm_end and any(ltm.get(k) is not None for k in ("revenue", "op_income", "cfo")):
+    if ltm_end and any(ltm.get(k) is not None for k in ("revenue", "op_income", "pretax", "cfo")):
         for k, series in inst.items():
             ltm[k] = inst_val(series, ltm_end)
         q = (_d(ltm_end).month - 1) // 3 + 1
@@ -1831,7 +1836,16 @@ def _ratios(c: dict, prev: Optional[dict]):
     liq = None if c.get("cash") is None else c["cash"] + (c.get("st_invest") or 0)
     c["cash_liq"] = liq
     c["net_debt"] = None if debt is None or liq is None else debt - liq
-    c["ebitda"] = None if c.get("op_income") is None else c["op_income"] + (c.get("da") or 0)
+    if c.get("op_income") is not None:
+        c["ebitda"] = c["op_income"] + (c.get("da") or 0)
+        c["ebitda_method"] = "op"
+    elif c.get("pretax") is not None:
+        # No operating-income line reported (common for industrials): rebuild from pre-tax income
+        c["ebitda"] = c["pretax"] + abs(c.get("interest") or 0) + (c.get("da") or 0) + abs(c.get("impairment") or 0)
+        c["ebitda_method"] = "pretax"
+    else:
+        c["ebitda"] = None
+        c["ebitda_method"] = None
     c["fcf"] = None if c.get("cfo") is None else c["cfo"] - abs(c.get("capex") or 0)
     c["sh_returns"] = None if c.get("dividends") is None and c.get("buybacks") is None else \
         abs(c.get("dividends") or 0) + abs(c.get("buybacks") or 0)
@@ -1889,14 +1903,16 @@ def _latest_col(fin: dict) -> dict:
     return cols[-1] if cols else {}
 
 
-async def pick_peers(name: str, ticker: str, sic: str) -> list:
+async def pick_peers(name: str, ticker: str, sic: str, revenue: Optional[float] = None) -> list:
     """Ask a fast model for 5 US-listed peers (SEC filers) to compare against."""
     try:
         res = await claude_json(
             "You pick credit comparables. Return ONLY JSON.",
-            f"Company: {name} (ticker {ticker}); SEC industry: {sic}.\n"
-            "List the 5 closest US-listed public peers that file 10-Ks with the SEC: same industry and business mix, "
-            "similar scale where possible, issuers of corporate bonds preferred. Use their primary US stock ticker. "
+            f"Company: {name} (ticker {ticker}); SEC industry: {sic}; annual revenue about {_fmt_money(revenue)}.\n"
+            "List the 5 best credit comparables: US-listed companies that file 10-Ks with the SEC (not foreign filers). "
+            "First choice: same industry and business mix. If there are fewer than 5 of those, fill with the closest "
+            "adjacent industry (e.g. a tire maker -> large auto-parts suppliers). Prefer similar scale (roughly 0.3x-3x the "
+            "revenue) and active corporate bond issuers; avoid tiny companies. Use their primary US stock ticker. "
             'Return {"peers": [{"ticker": "XXX", "name": "Company"}]}. Do not include the company itself.',
             max_tokens=1500, model=NAME_MODEL)
         return [p for p in (res.get("peers") or []) if isinstance(p, dict) and p.get("ticker")][:6]
@@ -1940,6 +1956,10 @@ def _fmt_pct(v):
 def corp_tables_text(fin: dict, comps: list, med: dict) -> str:
     cols = fin.get("columns") or []
     lines = ["## Financials computed from SEC XBRL filings (authoritative — do not change these numbers)"]
+    if any(c.get("ebitda_method") == "pretax" for c in cols):
+        lines.append("Note: this company does not report an operating-income line in its XBRL data, so EBITDA = pre-tax income "
+                     "+ interest expense + D&A + impairment charges (it still includes restructuring and other one-off items). "
+                     "Add one footnote saying so.")
     lines.append("Period | " + " | ".join(c["label"] for c in cols))
     rows = [("Revenue", "revenue", _fmt_money), ("Revenue growth", "rev_growth", _fmt_pct),
             ("EBITDA (op. income + D&A)", "ebitda", _fmt_money), ("EBITDA margin", "ebitda_margin", _fmt_pct),
@@ -2013,7 +2033,7 @@ async def corp_report(cusip: str, figi: dict, model: str) -> dict:
         async def peers_task():
             if not cik:
                 return []
-            picks = await pick_peers(name, ticker, subs.get("sic", ""))
+            picks = await pick_peers(name, ticker, subs.get("sic", ""), _latest_col(fin).get("revenue"))
             rows = []
             found = [(p, sec_find_cik(tk, p["ticker"], p.get("name", ""))) for p in picks]
             found = [(p, h) for p, h in found if h and int(h["cik_str"]) != cik][:5]
@@ -2025,16 +2045,19 @@ async def corp_report(cusip: str, figi: dict, model: str) -> dict:
             return rows
 
         search = plain_issuer_name(name) if name.isupper() else name
-        search = re.sub(r"\b(Inc|Corp|Corporation|Co|LLC|Ltd|plc|Holdings)\.?$", "", search, flags=re.I).strip(" ,.") or search
+        search = re.sub(r"^the\s+", "", search, flags=re.I)
+        for _ in range(2):
+            search = re.sub(r"[,\s]+(Inc|Incorporated|Corp|Corporation|Co|Company|LLC|Ltd|plc|Holdings|N\.?V|S\.?A)\.?$", "",
+                            search, flags=re.I).strip(" ,.") or search
 
         async def web_task():
             async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=4.0)) as wc:
                 rm, rs, rf, news, debt = await asyncio.gather(
-                    brave_search(wc, f'"{search}" Moody\'s rating outlook', count=5),
-                    brave_search(wc, f'"{search}" S&P Global Ratings rating outlook', count=5),
-                    brave_search(wc, f'"{search}" Fitch Ratings rating outlook', count=5),
-                    brave_search(wc, f'"{search}" bonds OR debt OR earnings OR guidance news', count=8, freshness="pm"),
-                    brave_search(wc, f'"{search}" notes offering OR refinancing OR acquisition OR downgrade OR upgrade', count=6, freshness="py"),
+                    brave_search(wc, f"{search} Moody's rating outlook", count=6),
+                    brave_search(wc, f"{search} S&P Global Ratings rating outlook", count=6),
+                    brave_search(wc, f"{search} Fitch Ratings rating outlook", count=6),
+                    brave_search(wc, f"{search} {ticker} earnings debt news", count=8, freshness="pm"),
+                    brave_search(wc, f"{search} notes offering refinancing acquisition downgrade upgrade", count=6, freshness="py"),
                 )
             try:
                 texts = await asyncio.wait_for(fetch_report_texts(pick_report_urls(rm, rs, rf, limit=2)), timeout=12.0)
