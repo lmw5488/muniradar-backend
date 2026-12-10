@@ -12,7 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from typing import Optional
 
-app = FastAPI(title="MuniRadar Credit Intel API")
+app = FastAPI(title="CreditRadar Credit Intel API")
 
 app.add_middleware(
     CORSMiddleware,
@@ -25,7 +25,7 @@ app.add_middleware(
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 BRAVE_API_KEY     = os.environ.get("BRAVE_API_KEY", "")
 DEFAULT_MODEL     = os.environ.get("DEFAULT_MODEL", "claude-sonnet-5-5")
-BACKEND_VERSION   = "2026-12-10d (corp: capital structure + maturity wall)"
+BACKEND_VERSION   = "2026-12-10e (rebrand: CreditRadar)"
 NAME_MODEL        = os.environ.get("NAME_MODEL", "claude-haiku-5-5")   # fast model for issuer-name expansion
 DB_PATH           = os.environ.get("MUNIRADAR_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "muniradar.db"))
 
@@ -926,7 +926,7 @@ class LookupRequest(BaseModel):
 def health():
     return {
         "status": "ok",
-        "service": "MuniRadar Credit Intel API",
+        "service": "CreditRadar Credit Intel API",
         "web_enrichment": bool(BRAVE_API_KEY),
         "bloomberg": "preferred (OpenFIGI, then EMMA fallback active)",
         "version": BACKEND_VERSION,
@@ -1193,7 +1193,7 @@ conservativeness.rank: 5 = very conservative (high-grade, diversified, stable), 
 def _report_context(report: dict) -> str:
     keep = {k: report.get(k) for k in ("issuer", "ratings", "risks", "strengths", "key_metrics", "recent_developments",
                                        "investability", "overall_recommendation", "analyst_note", "security_pledge")}
-    return "## Saved MuniRadar report for this issuer\n" + json.dumps(keep)[:9000]
+    return "## Saved CreditRadar report for this issuer\n" + json.dumps(keep)[:9000]
 
 
 async def scan_issuer(group: dict) -> dict:
@@ -1594,7 +1594,7 @@ def delete_issuer(issuer_id: int):
 # ══════════════════════════════════════════════════════════════════════════════
 
 # SEC asks automated tools to identify themselves with a name + contact email.
-SEC_UA = os.environ.get("SEC_USER_AGENT", "MuniRadar credit research tool")
+SEC_UA = os.environ.get("SEC_USER_AGENT", "CreditRadar credit research tool")
 SEC_HEADERS = {"User-Agent": SEC_UA, "Accept-Encoding": "gzip, deflate"}
 SEC_TICKERS_FILE = os.path.join(os.path.dirname(DB_PATH), "sec_tickers.json")
 _SEC_TICKERS: dict = {"at": 0.0, "by_ticker": {}, "rows": []}
