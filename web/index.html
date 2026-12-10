@@ -1309,12 +1309,19 @@ function renderCorpCard(d, cusip) {
   const notes = (d.footnotes || []).filter(Boolean);
   const okR = x => x && !/^\s*(NR|N\/A|none|not rated)\b/i.test(x);
   const classR = o => (o && o.class_ratings || []).filter(c => c && okR(c.rating));
-  const ratingBadge = (agency, cls, o) => o && (okR(o.rating) || okR(o.issue_rating) || classR(o).length) ? `
-    <div class="rating-badge ${cls}" title="Issuer rating${okR(o.issue_rating) ? ' · this bond: ' + escHtml(o.issue_rating) : ''}">
-      <div class="agency">${agency}</div><div class="rating-val">${escHtml(okR(o.rating) ? o.rating : 'NR')}</div>
+  const ratingBadge = (agency, cls, o) => {
+    if (!o || !(okR(o.rating) || okR(o.issue_rating) || classR(o).length)) return '';
+    // Lead with THIS bond's rating (what Bloomberg shows on the bond); issuer rating underneath
+    const main = okR(o.issue_rating) ? o.issue_rating : (okR(o.rating) ? o.rating : 'NR');
+    const sub = okR(o.issue_rating) && okR(o.rating) ? `Issuer ${o.rating}`
+      : okR(o.issue_rating) ? 'Issuer n/a'
+      : okR(o.rating) ? 'Issuer rating' : (classR(o)[0] ? `${classR(o)[0].rating} ${String(classR(o)[0].class || '').replace(/senior\s+/i, '').slice(0, 18)}` : '');
+    const carried = (o.carried || []).length ? ` · from ${o.carried_from}` : '';
+    return `<div class="rating-badge ${cls}" title="${escHtml((classR(o).map(c => c.class + ': ' + c.rating).join(' · ') || '') + (carried ? ' — kept from the earlier report' + carried : ''))}">
+      <div class="agency">${agency}</div><div class="rating-val">${escHtml(main)}</div>
       <div class="outlook">${escHtml(o.outlook && o.outlook !== 'NR' ? o.outlook : '')}</div>
-      ${okR(o.issue_rating) && o.issue_rating !== o.rating ? `<div class="issue-r">Bond ${escHtml(o.issue_rating)}</div>`
-        : !okR(o.rating) && classR(o).length ? `<div class="issue-r" title="${escHtml(classR(o).map(c => c.class + ': ' + c.rating).join(' · '))}">${escHtml(classR(o)[0].rating)} ${escHtml(String(classR(o)[0].class || '').replace(/senior\s+/i, '').slice(0, 18))}</div>` : ''}</div>` : '';
+      ${sub ? `<div class="issue-r">${escHtml(sub)}${carried ? '*' : ''}</div>` : ''}</div>`;
+  };
   const prof = (d.credit_profile || '').toUpperCase();
   const profColor = prof === 'IG' ? 'var(--green)' : prof === 'HY' ? 'var(--red)' : 'var(--amber)';
   const bullets = arr => (arr || []).length ? `<ul class="c-bul">${arr.map(x => `<li>${x}</li>`).join('')}</ul>` : '<div class="c-empty">—</div>';
@@ -1429,7 +1436,7 @@ function renderCorpCard(d, cusip) {
           </div>
         </div>
         <div><div class="rating-badges">${ratingBadge("Moody's", 'moodys', r.moodys)}${ratingBadge('S&P', 'sp', r.sp)}${ratingBadge('Fitch', 'fitch', r.fitch)}</div>
-          <div class="c-rat-cap">Issuer ratings (CFR / ICR / IDR) · "Bond" = this bond's class</div></div>
+          <div class="c-rat-cap">Ratings on this bond · issuer rating (CFR / ICR / IDR) below${['moodys','sp','fitch'].some(a => (r[a]?.carried || []).length) ? ' · * kept from earlier report' : ''}</div></div>
       </div>
       ${i.description ? `<div class="issuer-description">${i.description}</div>` : ''}
       <div class="c-bond">

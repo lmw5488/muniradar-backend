@@ -25,7 +25,7 @@ app.add_middleware(
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 BRAVE_API_KEY     = os.environ.get("BRAVE_API_KEY", "")
 DEFAULT_MODEL     = os.environ.get("DEFAULT_MODEL", "claude-sonnet-5-5")
-BACKEND_VERSION   = "2026-12-10h (corp: fuller rating evidence per agency)"
+BACKEND_VERSION   = "2026-12-10i (corp: bond-level ratings lead, keep prior ratings)"
 NAME_MODEL        = os.environ.get("NAME_MODEL", "claude-haiku-5-5")   # fast model for issuer-name expansion
 DB_PATH           = os.environ.get("MUNIRADAR_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "muniradar.db"))
 
@@ -2311,7 +2311,7 @@ def corp_tables_text(fin: dict, comps: list, med: dict) -> str:
 
 CORP_SYSTEM = """You are a corporate credit analyst at The Tribeca Group (Morgan Stanley) writing a DATA-DRIVEN issuer credit report for investment-grade and high-yield bond investors. Be analytical and specific: cite figures, periods and changes. No recommendation, no price targets, no investability horizons, no opinions about whether to buy.
 
-RATINGS — issuer vs issue: agencies rate the ISSUER (Moody's CFR, S&P issuer credit rating, Fitch IDR) separately from each debt CLASS (secured loans are often rated above the issuer, unsecured/subordinated notes at or below it). "rating" must be the issuer-level rating; "issue_rating" the rating on the class this bond belongs to (from the capital structure section's ranking for this bond). Never put an instrument rating in "rating". If the evidence only gives instrument ratings, leave "rating" as the issuer rating if stated elsewhere, else "NR" with a footnote; put the rating for this bond's class in "issue_rating" and list EVERY instrument rating found (any class) in "class_ratings" so none is lost. When sources conflict, the most recent dated action wins (a downgrade after an affirmation replaces it); say which in last_action. Use the newest dated action per agency; an affirmation or new-issue rating that restates the issuer rating confirms it.
+RATINGS — issuer vs issue: agencies rate the ISSUER (Moody's CFR, S&P issuer credit rating, Fitch IDR) separately from each debt CLASS (secured loans are often rated above the issuer, unsecured/subordinated notes at or below it). "rating" must be the issuer-level rating; "issue_rating" the rating on the class this bond belongs to (from the capital structure section's ranking for this bond). Never put an instrument rating in "rating". If the evidence only gives instrument ratings, leave "rating" as the issuer rating if stated elsewhere, else "NR" with a footnote; put the rating for this bond's class in "issue_rating" and list EVERY instrument rating found (any class) in "class_ratings" so none is lost. Bonds of the same class from the same issuer rank pari passu and carry the same rating: a rating assigned to OTHER senior unsecured notes of this issuer (e.g. a new notes offering) IS this bond's issue_rating if this bond is also senior unsecured from the same entity. When sources conflict, the most recent dated action wins (a downgrade after an affirmation replaces it); say which in last_action. Use the newest dated action per agency; an affirmation or new-issue rating that restates the issuer rating confirms it.
 
 The financial tables in the prompt were computed from the company's SEC filings and are authoritative: quote them exactly, never recompute differently or substitute other numbers. Ratings come only from the dated web evidence provided — use the most recent dated rating per agency (an outlook change or affirmation that names the rating also confirms it); NR only if no evidence mentions that agency's rating for THIS company. Never invent ratings.
 
@@ -2383,13 +2383,14 @@ async def corp_report(cusip: str, figi: dict, model: str) -> dict:
 
         async def web_task():
             async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=4.0)) as wc:
-                rm, rs, rf, news, debt, rchg = await asyncio.gather(
+                rm, rs, rf, news, debt, rchg, rnotes = await asyncio.gather(
                     brave_search(wc, f"{search} Moody's corporate family rating CFR outlook", count=6),
                     brave_search(wc, f"{search} S&P Global Ratings issuer credit rating outlook", count=6),
                     brave_search(wc, f"{search} Fitch Ratings IDR outlook", count=6),
                     brave_search(wc, f"{search} {ticker} earnings debt news", count=8, freshness="pm"),
                     brave_search(wc, f"{search} notes offering refinancing acquisition downgrade upgrade", count=6, freshness="py"),
                     brave_search(wc, f"{search} rating downgrade upgrade affirmed Moody's S&P Fitch", count=8, freshness="py"),
+                    brave_search(wc, f"{search} senior unsecured notes rated Moody's S&P Fitch", count=6, freshness="py"),
                 )
             try:
                 # one full page per agency (plus the best rating-news article), so no agency is judged on snippets alone
@@ -2405,7 +2406,8 @@ async def corp_report(cusip: str, figi: dict, model: str) -> dict:
             return (format_search_results(rm, "Moody's rating evidence") + format_search_results(rs, "S&P rating evidence")
                     + format_search_results(rf, "Fitch rating evidence") + format_search_results(news, "Recent news (past month)")
                     + format_search_results(debt, "Debt / M&A / rating news (past year)")
-                    + format_search_results(rchg, "Rating changes (past year)") + (texts or ""))
+                    + format_search_results(rchg, "Rating changes (past year)")
+                    + format_search_results(rnotes, "Note / issue-level ratings (past year)") + (texts or ""))
 
         async def cap_task():
             try:
@@ -2436,6 +2438,24 @@ async def corp_report(cusip: str, figi: dict, model: str) -> dict:
     if not web.strip():
         intel["web_warning"] = ("Live web search returned no results, so ratings and news may be missing or out of date. "
                                 "SEC financials are unaffected. Re-run once web search is working.")
+
+    # Don't let a thinner search erase a rating a previous report found
+    try:
+        with db() as conn:
+            iid = find_issuer(conn, cusip, issuer_key(corp_key(figi)))
+            row = conn.execute("SELECT report_json, saved_at FROM issuers WHERE id = ?", (iid,)).fetchone() if iid else None
+        prev = (json.loads(row["report_json"]).get("ratings") or {}) if row else {}
+        bad = lambda x: not x or re.match(r"\s*(NR|N/A|none|not rated)\b", str(x), re.I)
+        for ag in ("moodys", "sp", "fitch"):
+            new, old = intel.setdefault("ratings", {}).setdefault(ag, {}), prev.get(ag) or {}
+            for fld in ("rating", "issue_rating"):
+                if bad(new.get(fld)) and not bad(old.get(fld)):
+                    new[fld] = old[fld]
+                    new.setdefault("carried", []).append(fld)
+            if new.get("carried"):
+                new["carried_from"] = (row["saved_at"] or "")[:10]
+    except Exception:
+        pass
 
     intel["kind"] = "corp"
     intel["bond_terms"] = terms
