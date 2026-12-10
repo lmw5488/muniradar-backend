@@ -804,6 +804,13 @@ sup.fn a { color: var(--gold); text-decoration: none; font-weight: 700; }
 .issue-r { font-size: 10px; color: var(--text-muted); margin-top: 3px; border-top: 1px solid var(--border-dim); padding-top: 3px; white-space: nowrap; }
 .c-rat-cap { font-size: 10px; color: var(--text-dim); text-align: right; margin-top: 4px; letter-spacing: .04em; }
 @media print { .c-liq { grid-template-columns: repeat(4, 1fr) !important; } }
+
+.rt-edit { width: 100%; border-collapse: collapse; font-size: 13px; }
+.rt-edit th { font-size: 11px; letter-spacing: .06em; text-transform: uppercase; color: var(--text-dim); text-align: left; padding: 4px 6px; }
+.rt-edit td { padding: 4px 6px; color: var(--text); }
+.rt-edit input { width: 100%; background: var(--surface-2); border: 1px solid var(--border); border-radius: 6px; color: var(--text); padding: 7px 9px; font: inherit; }
+.rt-edit input:focus { outline: none; border-color: var(--gold); }
+.verified-r { color: var(--green) !important; font-weight: 600; }
 </style>
 
 <!-- no settings overlay -->
@@ -816,6 +823,20 @@ sup.fn a { color: var(--gold); text-decoration: none; font-weight: 700; }
     <div class="modal-actions">
       <button class="btn-secondary" id="btn-pull-new">Pull new</button>
       <button class="btn-primary" id="btn-view-saved">View saved</button>
+    </div>
+  </div>
+</div>
+
+<!-- ─── EDIT RATINGS ─── -->
+<div class="modal-overlay" id="ratings-overlay" hidden>
+  <div class="modal" role="dialog" aria-modal="true" aria-labelledby="ratings-title" style="max-width:560px">
+    <h3 id="ratings-title">Edit ratings</h3>
+    <p style="font-size:13px;color:var(--text-muted);margin-bottom:12px">Enter ratings from Bloomberg. They're marked <strong>Verified</strong>, used by the AI as authoritative, and kept when someone pulls a new version. Leave an agency blank to go back to web-sourced ratings.</p>
+    <table class="rt-edit"><thead><tr><th></th><th>This bond</th><th>Issuer</th><th>Outlook</th></tr></thead><tbody id="rt-rows"></tbody></table>
+    <div id="rt-msg" style="font-size:12px;color:var(--red);min-height:16px;margin-top:6px"></div>
+    <div class="modal-actions">
+      <button class="btn-secondary" onclick="closeRatingsEditor()">Cancel</button>
+      <button class="btn-primary" id="rt-save" onclick="saveRatings()">Save</button>
     </div>
   </div>
 </div>
@@ -1063,6 +1084,7 @@ async function runIntel(forceNew) {
 
 // ─── RENDER ───
 function renderCard(d, cusip) {
+  window.__lastReport = d; window.__lastCusip = cusip;
   if (d.kind === 'corp') return renderCorpCard(d, cusip);
   d.overall_recommendation = normRec(d.overall_recommendation) || d.overall_recommendation;
   const i = d.issuer || {};
@@ -1074,6 +1096,7 @@ function renderCard(d, cusip) {
       <div class="agency">${agency}</div>
       <div class="rating-val">${obj.rating || 'NR'}</div>
       <div class="outlook">${obj.outlook || ''}</div>
+      ${obj.verified ? `<div class="issue-r verified-r" title="Entered by a user from Bloomberg on ${escHtml(obj.verified)}">✓ Verified</div>` : ''}
     </div>` : '';
 
   const verdictClass = v => v === 'INVESTABLE' ? 'invest-active' : v === 'CAUTIOUS' ? 'invest-cautious' : 'invest-avoid';
@@ -1320,7 +1343,8 @@ function renderCorpCard(d, cusip) {
     return `<div class="rating-badge ${cls}" title="${escHtml((classR(o).map(c => c.class + ': ' + c.rating).join(' · ') || '') + (carried ? ' — kept from the earlier report' + carried : ''))}">
       <div class="agency">${agency}</div><div class="rating-val">${escHtml(main)}</div>
       <div class="outlook">${escHtml(o.outlook && o.outlook !== 'NR' ? o.outlook : '')}</div>
-      ${sub ? `<div class="issue-r">${escHtml(sub)}${carried ? '*' : ''}</div>` : ''}</div>`;
+      ${sub ? `<div class="issue-r">${escHtml(sub)}${carried ? '*' : ''}</div>` : ''}
+      ${o.verified ? `<div class="issue-r verified-r" title="Entered by a user from Bloomberg on ${escHtml(o.verified)}">✓ Verified</div>` : ''}</div>`;
   };
   const prof = (d.credit_profile || '').toUpperCase();
   const profColor = prof === 'IG' ? 'var(--green)' : prof === 'HY' ? 'var(--red)' : 'var(--amber)';
@@ -1582,6 +1606,34 @@ async function openSaved(issuerId, cusip) {
   renderCard(intel, cusip || firstCusip);
 }
 
+// ─── EDIT RATINGS ───
+let rtCtx = null;
+function openRatingsEditor() {
+  const d = window.__lastReport; if (!d || !d.library) return;
+  rtCtx = { id: d.library.issuer_id, cusip: window.__lastCusip };
+  const r = d.ratings || {}, ov = d.rating_overrides || {};
+  const val = (ag, k) => { const v = (ov[ag] || {})[k] || (r[ag] || {})[k] || ''; return /^\s*(NR|N\/A)\b/i.test(v) ? '' : String(v).replace(/\s*\[\d+\]/g, ''); };
+  document.getElementById('rt-rows').innerHTML = [['moodys', "Moody's"], ['sp', 'S&P'], ['fitch', 'Fitch']].map(([ag, nm]) => `
+    <tr><td>${nm}</td>${['issue_rating', 'rating', 'outlook'].map(k => `<td><input data-ag="${ag}" data-k="${k}" value="${escHtml(val(ag, k))}" placeholder="${k === 'outlook' ? 'Stable' : '—'}" maxlength="20"></td>`).join('')}</tr>`).join('');
+  document.getElementById('rt-msg').textContent = '';
+  document.getElementById('ratings-overlay').hidden = false;
+}
+function closeRatingsEditor() { document.getElementById('ratings-overlay').hidden = true; }
+async function saveRatings() {
+  if (!rtCtx) return;
+  const body = { moodys: {}, sp: {}, fitch: {} };
+  document.querySelectorAll('#rt-rows input').forEach(i => { body[i.dataset.ag][i.dataset.k] = i.value.trim(); });
+  const btn = document.getElementById('rt-save'); btn.disabled = true; btn.textContent = 'Saving…';
+  try {
+    const res = await libraryFetch(`/api/issuers/${rtCtx.id}/ratings`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    if (res.intel.library) res.intel.library.viewing = true;
+    closeRatingsEditor();
+    renderCard(res.intel, rtCtx.cusip || res.cusip);
+  } catch (e) {
+    document.getElementById('rt-msg').textContent = `Couldn't save: ${e.message || e}`;
+  } finally { btn.disabled = false; btn.textContent = 'Save'; }
+}
+
 function savedBar(lib) {
   const pdfBtn = `<button class="btn-outline no-print" onclick="exportPdf('issuer')" title="Save this report as a PDF">Export PDF</button>`;
   if (!lib) return `<div class="saved-bar no-print"><div></div>${pdfBtn}</div>`;
@@ -1593,7 +1645,7 @@ function savedBar(lib) {
         ${lib.viewing ? 'From' : 'Generated'} ${escHtml(fmtDate(lib.saved_at))}
         ${cusips.length ? `<div class="cusips">CUSIPs on file: ${cusips.map(escHtml).join(', ')}</div>` : ''}
       </div>
-      <div class="saved-actions">${pdfBtn}${lib.viewing ? '<button class="btn-outline no-print" onclick="pullNewFromSaved()">Pull new</button>' : ''}</div>
+      <div class="saved-actions">${lib.issuer_id ? `<button class="btn-outline no-print" onclick="openRatingsEditor()">Edit ratings</button>` : ''}${pdfBtn}${lib.viewing ? '<button class="btn-outline no-print" onclick="pullNewFromSaved()">Pull new</button>' : ''}</div>
     </div>`;
 }
 

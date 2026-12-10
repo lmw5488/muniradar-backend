@@ -25,7 +25,7 @@ app.add_middleware(
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 BRAVE_API_KEY     = os.environ.get("BRAVE_API_KEY", "")
 DEFAULT_MODEL     = os.environ.get("DEFAULT_MODEL", "claude-sonnet-5-5")
-BACKEND_VERSION   = "2026-12-10i (corp: bond-level ratings lead, keep prior ratings)"
+BACKEND_VERSION   = "2026-12-10j (verified rating overrides)"
 NAME_MODEL        = os.environ.get("NAME_MODEL", "claude-haiku-5-5")   # fast model for issuer-name expansion
 DB_PATH           = os.environ.get("MUNIRADAR_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "muniradar.db"))
 
@@ -1010,9 +1010,12 @@ async def credit_intel(req: CreditIntelRequest):
 3. Note in data_note that no verified source was available
 4. Still provide whatever sector analysis and investability framework you can based on any web data found"""
 
+    ov = load_rating_overrides(cusip, issuer_key(identity.get("official_name") or identity.get("issuer_name") or "")) \
+        if data_source != "none" else {}
     user_message = f"""Analyze CUSIP: {cusip}
 
 {bloomberg_section}
+{overrides_text(ov)}
 {web_data}{pdf_section}
 
 {data_instructions}"""
@@ -1051,6 +1054,7 @@ async def credit_intel(req: CreditIntelRequest):
         raise HTTPException(status_code=500, detail=f"JSON parse error: {e}")
 
     intel["overall_recommendation"] = normalize_rec(intel.get("overall_recommendation")) or intel.get("overall_recommendation")
+    apply_rating_overrides(intel, ov)
     if not web_data.strip():
         intel["web_warning"] = ("Live web search returned no results for this report, so ratings, metrics and news may be "
                                 "out of date (from the AI's background knowledge). Re-run once web search is working.")
@@ -1574,6 +1578,82 @@ def get_issuer(issuer_id: int):
         intel["library"] = library_meta(conn, issuer_id)
     cusips = intel["library"]["cusips"]
     return {"cusip": cusips[0] if cusips else "", "intel": intel}
+
+
+# ── Verified ratings entered by a user (e.g. from Bloomberg) — authoritative, survive "Pull new" ──
+_AGENCIES = ("moodys", "sp", "fitch")
+_AG_NAME = {"moodys": "Moody's", "sp": "S&P", "fitch": "Fitch"}
+
+
+def load_rating_overrides(cusip: str, key: str) -> dict:
+    try:
+        with db() as conn:
+            iid = find_issuer(conn, cusip, key)
+            row = conn.execute("SELECT report_json FROM issuers WHERE id = ?", (iid,)).fetchone() if iid else None
+        return (json.loads(row["report_json"]).get("rating_overrides") or {}) if row else {}
+    except Exception:
+        return {}
+
+
+def overrides_text(ov: dict) -> str:
+    if not ov:
+        return ""
+    lines = ["## VERIFIED RATINGS (entered by an analyst from Bloomberg — authoritative: use exactly, do not footnote as uncertain)"]
+    for ag in _AGENCIES:
+        o = ov.get(ag) or {}
+        bits = [f"{lbl} {o[k]}" for k, lbl in (("issue_rating", "this bond"), ("rating", "issuer"), ("outlook", "outlook")) if o.get(k)]
+        if bits:
+            lines.append(f"- {_AG_NAME[ag]}: " + ", ".join(bits) + f" (verified {o.get('at', '')})")
+    return "\n".join(lines) if len(lines) > 1 else ""
+
+
+def apply_rating_overrides(intel: dict, ov: dict) -> dict:
+    if not ov:
+        return intel
+    rt = intel.setdefault("ratings", {})
+    for ag in _AGENCIES:
+        o = ov.get(ag) or {}
+        if not any(o.get(k) for k in ("rating", "issue_rating", "outlook")):
+            continue
+        r = rt.setdefault(ag, {})
+        for k in ("rating", "issue_rating", "outlook"):
+            if o.get(k):
+                r[k] = o[k]
+        r.pop("carried", None)
+        r["verified"] = o.get("at", "")
+    intel["rating_overrides"] = ov
+    return intel
+
+
+class RatingsUpdate(BaseModel):
+    moodys: Optional[dict] = None
+    sp: Optional[dict] = None
+    fitch: Optional[dict] = None
+
+
+@app.put("/api/issuers/{issuer_id}/ratings")
+def update_ratings(issuer_id: int, body: RatingsUpdate):
+    today = datetime.now().strftime("%Y-%m-%d")
+    with db() as conn:
+        r = conn.execute("SELECT report_json FROM issuers WHERE id = ?", (issuer_id,)).fetchone()
+        if not r:
+            raise HTTPException(status_code=404, detail="Not found")
+        intel = json.loads(r["report_json"])
+        ov = intel.get("rating_overrides") or {}
+        for ag in _AGENCIES:
+            vals = getattr(body, ag)
+            if vals is None:
+                continue
+            clean = {k: str(vals.get(k) or "").strip()[:20] for k in ("rating", "issue_rating", "outlook")}
+            if any(clean.values()):
+                ov[ag] = {**clean, "at": today}
+            else:
+                ov.pop(ag, None)            # cleared -> back to web-sourced ratings
+                (intel.get("ratings") or {}).get(ag, {}).pop("verified", None)
+        apply_rating_overrides(intel, ov)
+        intel["rating_overrides"] = ov
+        conn.execute("UPDATE issuers SET report_json=? WHERE id=?", (json.dumps(intel), issuer_id))
+    return get_issuer(issuer_id)
 
 
 @app.delete("/api/issuers/{issuer_id}")
@@ -2434,6 +2514,9 @@ async def corp_report(cusip: str, figi: dict, model: str) -> dict:
               + (f"\n\n## Revolver (SEC XBRL tags)\n{json.dumps(fin.get('revolver'))}" if fin.get("revolver") else "")
               + (f"\n\n## Recent SEC filings (last 180 days)\n{filings_txt}" if filings_txt else "")
               + f"\n\n{web}")
+    ov = load_rating_overrides(cusip, issuer_key(corp_key(figi)))
+    if ov:
+        prompt = overrides_text(ov) + "\n\n" + prompt
     intel = await claude_json(CORP_SYSTEM, prompt, max_tokens=16000, model=model)
     if not web.strip():
         intel["web_warning"] = ("Live web search returned no results, so ratings and news may be missing or out of date. "
@@ -2457,6 +2540,7 @@ async def corp_report(cusip: str, figi: dict, model: str) -> dict:
     except Exception:
         pass
 
+    apply_rating_overrides(intel, ov)
     intel["kind"] = "corp"
     intel["bond_terms"] = terms
     intel["financials"] = fin["columns"]
