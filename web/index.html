@@ -1308,11 +1308,13 @@ function renderCorpCard(d, cusip) {
   const comps = d.comps || [], med = d.comps_median || {};
   const notes = (d.footnotes || []).filter(Boolean);
   const okR = x => x && !/^\s*(NR|N\/A|none|not rated)\b/i.test(x);
-  const ratingBadge = (agency, cls, o) => o && (okR(o.rating) || okR(o.issue_rating)) ? `
+  const classR = o => (o && o.class_ratings || []).filter(c => c && okR(c.rating));
+  const ratingBadge = (agency, cls, o) => o && (okR(o.rating) || okR(o.issue_rating) || classR(o).length) ? `
     <div class="rating-badge ${cls}" title="Issuer rating${okR(o.issue_rating) ? ' · this bond: ' + escHtml(o.issue_rating) : ''}">
       <div class="agency">${agency}</div><div class="rating-val">${escHtml(okR(o.rating) ? o.rating : 'NR')}</div>
       <div class="outlook">${escHtml(o.outlook && o.outlook !== 'NR' ? o.outlook : '')}</div>
-      ${okR(o.issue_rating) && o.issue_rating !== o.rating ? `<div class="issue-r">Bond ${escHtml(o.issue_rating)}</div>` : ''}</div>` : '';
+      ${okR(o.issue_rating) && o.issue_rating !== o.rating ? `<div class="issue-r">Bond ${escHtml(o.issue_rating)}</div>`
+        : !okR(o.rating) && classR(o).length ? `<div class="issue-r" title="${escHtml(classR(o).map(c => c.class + ': ' + c.rating).join(' · '))}">${escHtml(classR(o)[0].rating)} ${escHtml(String(classR(o)[0].class || '').replace(/senior\s+/i, '').slice(0, 18))}</div>` : ''}</div>` : '';
   const prof = (d.credit_profile || '').toUpperCase();
   const profColor = prof === 'IG' ? 'var(--green)' : prof === 'HY' ? 'var(--red)' : 'var(--amber)';
   const bullets = arr => (arr || []).length ? `<ul class="c-bul">${arr.map(x => `<li>${x}</li>`).join('')}</ul>` : '<div class="c-empty">—</div>';
