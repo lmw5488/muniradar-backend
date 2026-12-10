@@ -25,7 +25,7 @@ app.add_middleware(
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 BRAVE_API_KEY     = os.environ.get("BRAVE_API_KEY", "")
 DEFAULT_MODEL     = os.environ.get("DEFAULT_MODEL", "claude-sonnet-5-5")
-BACKEND_VERSION   = "2026-12-10e (rebrand: CreditRadar)"
+BACKEND_VERSION   = "2026-12-10f (corp: issuer vs bond ratings, better debt extraction)"
 NAME_MODEL        = os.environ.get("NAME_MODEL", "claude-haiku-5-5")   # fast model for issuer-name expansion
 DB_PATH           = os.environ.get("MUNIRADAR_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "muniradar.db"))
 
@@ -1836,7 +1836,21 @@ def parse_financials(facts: dict, years: int = 4) -> dict:
 
     for i, c in enumerate(cols):
         _ratios(c, cols[i - 1] if i and cols[i - 1]["kind"] == "FY" and c["kind"] == "FY" else None)
-    return {"entity": facts.get("entityName", ""), "columns": cols, "maturities": parse_maturities(facts)}
+    return {"entity": facts.get("entityName", ""), "columns": cols, "maturities": parse_maturities(facts),
+            "revolver": parse_revolver(facts)}
+
+
+def parse_revolver(facts: dict) -> dict:
+    """Revolver size / availability / drawn, when the company tags them without dimensions."""
+    out = {}
+    for k, names in (("capacity", ["LineOfCreditFacilityMaximumBorrowingCapacity"]),
+                     ("available", ["LineOfCreditFacilityRemainingBorrowingCapacity"]),
+                     ("drawn", ["LineOfCredit", "LongTermLineOfCredit", "LinesOfCreditCurrent"])):
+        ser = _collect(facts, names, True)
+        if ser:
+            out[k] = ser[-1][2]
+            out[k + "_as_of"] = ser[-1][1]
+    return out
 
 
 _MATURITY_CONCEPTS = [
@@ -1959,21 +1973,35 @@ _DEBT_WORDS = re.compile(r"senior notes|senior secured|term loan|revolving credi
                          r"commercial paper|SOFR|unsecured notes|subordinated", re.I)
 
 
-def find_debt_section(text: str, width: int = 22000) -> str:
-    """Pick the stretch of the filing that reads most like the debt footnote."""
+def _debt_score(chunk: str) -> int:
+    score = len(_DEBT_WORDS.findall(chunk)) * 3 + len(re.findall(r"due\s+20\d\d", chunk, re.I)) * 4 \
+        + len(re.findall(r"\d\.\d{2,3}\s?%", chunk))
+    # debt tables: lines with an instrument word followed by dollar amounts
+    score += 3 * len(re.findall(r"(?im)^.*(notes|loan|facility|revolv|debentures|borrowings).{0,80}\$?\s?\d{1,3}(,\d{3})+", chunk))
+    if re.search(r"\b(long-term debt|debt and credit|borrowings|financing arrangements|indebtedness|^\s*debt\b)", chunk[:2500], re.I | re.M):
+        score += 25
+    return score
+
+
+def find_debt_section(text: str, width: int = 14000, windows: int = 3) -> str:
+    """Pick the stretches of the filing that read most like the debt footnote, plus the liquidity discussion."""
     if not text:
         return ""
-    best, best_i = -1, 0
-    step = 3000
-    for i in range(0, max(1, len(text) - width // 2), step):
-        chunk = text[i:i + width]
-        score = len(_DEBT_WORDS.findall(chunk)) * 3 + len(re.findall(r"due\s+20\d\d", chunk, re.I)) * 4 \
-            + len(re.findall(r"\d\.\d{2,3}\s?%", chunk))
-        if re.search(r"\b(long-term debt|debt and credit|borrowings|financing arrangements|indebtedness)\b", chunk[:2500], re.I):
-            score += 25
-        if score > best:
-            best, best_i = score, i
-    return text[best_i:best_i + width]
+    step = 2500
+    scored = sorted(((_debt_score(text[i:i + width]), i) for i in range(0, max(1, len(text) - width // 3), step)), reverse=True)
+    picked = []
+    for sc, i in scored:
+        if sc <= 0 or len(picked) >= windows:
+            break
+        if all(abs(i - j) >= width for j in picked):
+            picked.append(i)
+    parts = [text[i:i + width] for i in sorted(picked)]
+    m = None
+    for m in re.finditer(r"liquidity and capital resources", text, re.I):
+        pass   # take the last mention (MD&A, not the table of contents)
+    if m and all(abs(m.start() - j) >= width for j in picked):
+        parts.append(text[m.start():m.start() + 10000])
+    return "\n\n[...]\n\n".join(parts)
 
 
 async def sec_filing_text(client: httpx.AsyncClient, url: str) -> str:
@@ -1989,7 +2017,7 @@ async def sec_filing_text(client: httpx.AsyncClient, url: str) -> str:
 
 CAP_SYSTEM = """You extract a company's debt capital structure from its SEC filing text. Return ONLY JSON. Use only what the text says; never invent instruments or amounts."""
 
-CAP_PROMPT = """From this excerpt of {name}'s {form} (period ending {period}), list every debt instrument outstanding at the period end.
+CAP_PROMPT = """From these excerpts of {name}'s {form} (period ending {period}), list every debt instrument outstanding at the period end.
 
 Return {{"as_of": "YYYY-MM-DD", "units_note": "what units the table used",
  "tranches": [{{"instrument": "e.g. 5.25% Senior Notes due 2031 / Term Loan B / Revolving credit facility",
@@ -2007,7 +2035,8 @@ commitment in facility_size_mm, the drawn amount in amount_mm (0 if undrawn) and
 Use principal (face) amounts, not net of discounts, when both are shown. Leave finance leases, unamortized discounts and
 debt issuance costs out of tranches (put finance leases and other small items in other_debt_mm). If a ranking is not
 stated, notes are usually unsecured and bank term loans usually first-lien secured — pick that but only if the text
-does not say otherwise.
+does not say otherwise. The excerpts may include the debt footnote and the MD&A liquidity section — use both, and
+include the revolver even if it is undrawn (amount_mm 0, with its size).
 
 TEXT:
 {text}"""
@@ -2031,8 +2060,8 @@ async def build_cap_structure(client: httpx.AsyncClient, name: str, periodic: Op
     except Exception:
         return {}
     tr = [t for t in (res.get("tranches") or []) if isinstance(t, dict) and t.get("instrument")]
-    if not tr:
-        return {}
+    if not tr or not any(isinstance(t.get("amount_mm"), (int, float)) and t["amount_mm"] > 0 for t in tr):
+        return {}   # no usable amounts: better to show nothing than an empty table
     for t in tr:
         t["ranking"] = t.get("ranking") if t.get("ranking") in _RANK_ORDER else "other"
         for k in ("amount_mm", "facility_size_mm", "available_mm"):
@@ -2070,6 +2099,8 @@ async def build_cap_structure(client: httpx.AsyncClient, name: str, periodic: Op
     if not revolver_avail:
         revolver_avail = sum(max(0.0, (t.get("facility_size_mm") or 0) - (t.get("amount_mm") or 0))
                              for t in tr if t.get("facility_size_mm")) * 1e6 or None
+    if not revolver_avail and (fin.get("revolver") or {}).get("available"):
+        revolver_avail = fin["revolver"]["available"]
     return {
         "as_of": res.get("as_of") or periodic.get("period"), "source_form": periodic["form"], "source_url": periodic["url"],
         "source_date": periodic["date"], "units_note": res.get("units_note", ""), "tranches": tr, "layers": layers,
@@ -2209,6 +2240,8 @@ def corp_tables_text(fin: dict, comps: list, med: dict) -> str:
 
 CORP_SYSTEM = """You are a corporate credit analyst at The Tribeca Group (Morgan Stanley) writing a DATA-DRIVEN issuer credit report for investment-grade and high-yield bond investors. Be analytical and specific: cite figures, periods and changes. No recommendation, no price targets, no investability horizons, no opinions about whether to buy.
 
+RATINGS — issuer vs issue: agencies rate the ISSUER (Moody's CFR, S&P issuer credit rating, Fitch IDR) separately from each debt CLASS (secured loans are often rated above the issuer, unsecured/subordinated notes at or below it). "rating" must be the issuer-level rating; "issue_rating" the rating on the class this bond belongs to (from the capital structure section's ranking for this bond). Never put an instrument rating in "rating". If the evidence only gives an instrument rating, leave "rating" as the issuer rating if stated elsewhere, else "NR" with a footnote, and put the instrument rating in "issue_rating". Use the newest dated action per agency; an affirmation or new-issue rating that restates the issuer rating confirms it.
+
 The financial tables in the prompt were computed from the company's SEC filings and are authoritative: quote them exactly, never recompute differently or substitute other numbers. Ratings come only from the dated web evidence provided — use the most recent dated rating per agency (an outlook change or affirmation that names the rating also confirms it); NR only if no evidence mentions that agency's rating for THIS company. Never invent ratings.
 
 FOOTNOTES — keep the body clean. Never write caveats like "not disclosed", "could not be retrieved", "unconfirmed", "estimated" or "verify" in the body. Write the statement plainly, append a numbered marker like [1], and put the explanation in "footnotes" (footnotes[0] is [1]). Reuse numbers for the same caveat. If nothing needs a caveat, return [].
@@ -2219,9 +2252,10 @@ Return ONLY JSON:
              "hq": "City, State/Country", "description": "2-3 sentences: what the company does, its scale, business mix and market position"},
   "credit_profile": "IG | HY | Crossover | NR",
   "ratings": {
-    "moodys": {"rating": "A1 | ... | NR", "outlook": "Stable | Positive | Negative | Watch | NR", "last_action": "Brief, with date"},
-    "sp":     {"rating": "...", "outlook": "...", "last_action": "..."},
-    "fitch":  {"rating": "...", "outlook": "...", "last_action": "..."}
+    "moodys": {"rating": "ISSUER-level: Corporate Family Rating (CFR), e.g. Ba2 | NR", "outlook": "Stable | Positive | Negative | Watch | NR",
+               "issue_rating": "rating on THIS bond's class (e.g. senior unsecured notes Ba3) | NR", "last_action": "Brief, with date"},
+    "sp":     {"rating": "ISSUER-level: issuer credit rating (ICR), e.g. BB", "outlook": "...", "issue_rating": "S&P rating on this bond's class", "last_action": "..."},
+    "fitch":  {"rating": "ISSUER-level: Issuer Default Rating (IDR), e.g. BB", "outlook": "...", "issue_rating": "Fitch rating on this bond's class, e.g. BB/RR4", "last_action": "..."}
   },
   "bond": {"seniority": "Senior unsecured | Senior secured | Subordinated | ... (footnote if inferred)", "issuing_entity": "Parent / named subsidiary", "notes": "One sentence on where this bond sits in the capital structure, if known"},
   "key_takeaways": ["3-4 bullets, the most important credit facts with numbers"],
@@ -2277,9 +2311,9 @@ async def corp_report(cusip: str, figi: dict, model: str) -> dict:
         async def web_task():
             async with httpx.AsyncClient(timeout=httpx.Timeout(8.0, connect=4.0)) as wc:
                 rm, rs, rf, news, debt = await asyncio.gather(
-                    brave_search(wc, f"{search} Moody's rating outlook", count=6),
-                    brave_search(wc, f"{search} S&P Global Ratings rating outlook", count=6),
-                    brave_search(wc, f"{search} Fitch Ratings rating outlook", count=6),
+                    brave_search(wc, f"{search} Moody's corporate family rating CFR outlook", count=6),
+                    brave_search(wc, f"{search} S&P Global Ratings issuer credit rating outlook", count=6),
+                    brave_search(wc, f"{search} Fitch Ratings IDR outlook", count=6),
                     brave_search(wc, f"{search} {ticker} earnings debt news", count=8, freshness="pm"),
                     brave_search(wc, f"{search} notes offering refinancing acquisition downgrade upgrade", count=6, freshness="py"),
                 )
@@ -2312,7 +2346,8 @@ async def corp_report(cusip: str, figi: dict, model: str) -> dict:
                  "## Financials\nNo SEC XBRL financials were found for this issuer (private, foreign or subsidiary issuer). "
                  "Use web evidence and footnote every figure.")
               + ("\n\n" + maturities_text(fin.get("maturities") or {}) if fin.get("maturities") else "")
-              + ("\n\n" + cap_text(cap) if cap else "\n\n## Capital structure\nNot extracted from filings — footnote anything said about it.")
+              + ("\n\n" + cap_text(cap) if cap else "\n\n## Capital structure\nThe debt table could not be extracted from the filing — footnote anything said about it.")
+              + (f"\n\n## Revolver (SEC XBRL tags)\n{json.dumps(fin.get('revolver'))}" if fin.get("revolver") else "")
               + (f"\n\n## Recent SEC filings (last 180 days)\n{filings_txt}" if filings_txt else "")
               + f"\n\n{web}")
     intel = await claude_json(CORP_SYSTEM, prompt, max_tokens=16000, model=model)
@@ -2324,6 +2359,13 @@ async def corp_report(cusip: str, figi: dict, model: str) -> dict:
     intel["bond_terms"] = terms
     intel["financials"] = fin["columns"]
     intel["comps"] = comps
+    if not cap and (fin.get("revolver") or {}).get("available") is not None:
+        col = _latest_col(fin)
+        rv = fin["revolver"]
+        cap = {"tranches": [], "cash": col.get("cash_liq"), "revolver_available": rv.get("available"),
+               "revolver_note": f"Revolver capacity {_fmt_money(rv.get('capacity'))}, available {_fmt_money(rv.get('available'))} "
+                                f"as of {rv.get('available_as_of')} (SEC XBRL).",
+               "liquidity": (col.get("cash_liq") or 0) + (rv.get("available") or 0)}
     intel["cap_structure"] = cap or {}
     intel["maturities"] = fin.get("maturities") or {}
     intel["comps_median"] = med

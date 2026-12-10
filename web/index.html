@@ -801,6 +801,8 @@ sup.fn a { color: var(--gold); text-decoration: none; font-weight: 700; }
 .c-cap .c-this td { background: rgba(74,222,128,0.07); }
 .c-this-tag { font-size: 10px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; color: var(--green); border: 1px solid var(--green); border-radius: 4px; padding: 1px 5px; margin-left: 6px; }
 .c-legend a { color: var(--gold); }
+.issue-r { font-size: 10px; color: var(--text-muted); margin-top: 3px; border-top: 1px solid var(--border-dim); padding-top: 3px; white-space: nowrap; }
+.c-rat-cap { font-size: 10px; color: var(--text-dim); text-align: right; margin-top: 4px; letter-spacing: .04em; }
 @media print { .c-liq { grid-template-columns: repeat(4, 1fr) !important; } }
 </style>
 
@@ -1305,8 +1307,12 @@ function renderCorpCard(d, cusip) {
   const cols = d.financials || [];
   const comps = d.comps || [], med = d.comps_median || {};
   const notes = (d.footnotes || []).filter(Boolean);
-  const ratingBadge = (agency, cls, o) => o && o.rating && o.rating !== 'NR' ? `
-    <div class="rating-badge ${cls}"><div class="agency">${agency}</div><div class="rating-val">${escHtml(o.rating)}</div><div class="outlook">${escHtml(o.outlook || '')}</div></div>` : '';
+  const okR = x => x && !/^\s*(NR|N\/A|none|not rated)\b/i.test(x);
+  const ratingBadge = (agency, cls, o) => o && (okR(o.rating) || okR(o.issue_rating)) ? `
+    <div class="rating-badge ${cls}" title="Issuer rating${okR(o.issue_rating) ? ' · this bond: ' + escHtml(o.issue_rating) : ''}">
+      <div class="agency">${agency}</div><div class="rating-val">${escHtml(okR(o.rating) ? o.rating : 'NR')}</div>
+      <div class="outlook">${escHtml(o.outlook && o.outlook !== 'NR' ? o.outlook : '')}</div>
+      ${okR(o.issue_rating) && o.issue_rating !== o.rating ? `<div class="issue-r">Bond ${escHtml(o.issue_rating)}</div>` : ''}</div>` : '';
   const prof = (d.credit_profile || '').toUpperCase();
   const profColor = prof === 'IG' ? 'var(--green)' : prof === 'HY' ? 'var(--red)' : 'var(--amber)';
   const bullets = arr => (arr || []).length ? `<ul class="c-bul">${arr.map(x => `<li>${x}</li>`).join('')}</ul>` : '<div class="c-empty">—</div>';
@@ -1371,7 +1377,7 @@ function renderCorpCard(d, cusip) {
         <div class="c-mat-bar${liq && x.amount > liq ? ' over' : ''}" style="height:${Math.max(2, Math.round(x.amount / mMax * 110))}px"></div>
         <div class="c-mat-lbl">${escHtml(x.label)}</div></div>`).join('')}</div>
     <div class="c-legend">Debt principal due by year, from the ${escHtml((mat.as_of || '').slice(0, 4))} annual report (SEC XBRL)${liq ? ` · <span class="c-down">■</span> exceeds current liquidity of ${cMoney(liq)}` : ''}</div>` : '';
-  const liqTiles = cap.tranches ? `<div class="c-liq">
+  const liqTiles = (cap.liquidity != null || cap.revolver_available != null) ? `<div class="c-liq">
       <div><span>Cash &amp; ST investments</span><strong>${cMoney(cap.cash)}</strong></div>
       <div><span>Undrawn revolver</span><strong>${cMoney(cap.revolver_available)}</strong></div>
       <div><span>Total liquidity</span><strong>${cMoney(cap.liquidity)}</strong></div>
@@ -1419,7 +1425,8 @@ function renderCorpCard(d, cusip) {
             <span class="chip neutral" style="font-family:'IBM Plex Mono',monospace;font-size:10px;">${escHtml(cusip)}</span>
           </div>
         </div>
-        <div class="rating-badges">${ratingBadge("Moody's", 'moodys', r.moodys)}${ratingBadge('S&P', 'sp', r.sp)}${ratingBadge('Fitch', 'fitch', r.fitch)}</div>
+        <div><div class="rating-badges">${ratingBadge("Moody's", 'moodys', r.moodys)}${ratingBadge('S&P', 'sp', r.sp)}${ratingBadge('Fitch', 'fitch', r.fitch)}</div>
+          <div class="c-rat-cap">Issuer ratings (CFR / ICR / IDR) · "Bond" = this bond's class</div></div>
       </div>
       ${i.description ? `<div class="issuer-description">${i.description}</div>` : ''}
       <div class="c-bond">
