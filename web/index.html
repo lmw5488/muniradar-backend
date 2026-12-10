@@ -1390,7 +1390,8 @@ function renderCorpCard(d, cusip) {
     (cap.layers || []).forEach(layer => {
       cap.tranches.filter(x => x.ranking === layer.ranking).forEach(x => rows.push(`
         <tr class="${x.match ? 'c-this' : ''}"><td>${escHtml(x.instrument)}${x.match === 'this' ? ' <span class="c-this-tag">This bond</span>' : x.match === 'possible' ? ' <span class="c-this-tag">Possible match</span>' : ''}
-          ${x.issuer_entity && !/^parent$/i.test(x.issuer_entity) && normCo(x.issuer_entity) !== normCo(i.name) ? `<div class="c-sub">${escHtml(x.issuer_entity)}</div>` : ''}</td>
+          ${x.issuer_entity && !/^parent$/i.test(x.issuer_entity) && normCo(x.issuer_entity) !== normCo(i.name) ? `<div class="c-sub">${escHtml(x.issuer_entity)}</div>` : ''}
+          ${x.note ? `<div class="c-sub">${escHtml(x.note)}${x.source ? ' · ' + escHtml(x.source) : ''}</div>` : ''}</td>
           <td>${escHtml(x.rate && !/not stated/i.test(x.rate) ? x.rate : '—')}</td><td>${escHtml(String(x.maturity || '—'))}</td>
           <td>${x.facility_size_mm ? cMoney(x.facility_size_mm * 1e6) : ''}</td><td>${cMoney((x.amount_mm || 0) * 1e6)}</td><td></td></tr>`));
       rows.push(`<tr class="c-layer"><td colspan="4">Through ${escHtml(RL[layer.ranking] || layer.label)}</td><td>${cMoney(layer.cumulative)}</td><td>${cX(layer.cum_leverage)}</td></tr>`);
@@ -1404,7 +1405,7 @@ function renderCorpCard(d, cusip) {
           <tr><td colspan="4">Less cash &amp; ST investments</td><td>${cMoney(cap.cash != null ? -cap.cash : null)}</td><td></td></tr>
           <tr class="c-total"><td colspan="4">Net debt</td><td>${cMoney(cap.cash != null ? cap.total - cap.cash : null)}</td><td>${cX(cap.net_leverage)}</td></tr>
         </tbody></table></div>
-      <div class="c-legend">Leverage = cumulative debt ÷ ${escHtml(cap.ebitda_period || '')} EBITDA · as of ${escHtml(cap.as_of || '')}, from the <a href="${escHtml(cap.source_url || '#')}" target="_blank" rel="noopener">${escHtml(cap.source_form || '')} filed ${escHtml(cap.source_date || '')}</a> (debt footnote read by AI)${cap.reconciles === false ? ` · <span class="c-down">Tranche total ${cMoney(cap.total)} differs from reported total debt ${cMoney(cap.xbrl_total)} — check the filing</span>` : ''}</div>
+      <div class="c-legend">Leverage = cumulative debt ÷ ${escHtml(cap.ebitda_period || '')} EBITDA · as of ${escHtml(cap.as_of || '')}, from ${(cap.sources && cap.sources.length ? cap.sources : [{ form: cap.source_form, date: cap.source_date, url: cap.source_url }]).map(s => `<a href="${escHtml(s.url || '#')}" target="_blank" rel="noopener">${escHtml(s.form || '')} (${escHtml(fmtShortDate(s.date))})</a>`).join(', ')} — debt notes read by AI${cap.reconciles === false ? ` · <span class="c-down">Instruments as of quarter-end sum to ${cMoney(cap.quarter_total ?? cap.total)} vs reported total debt ${cMoney(cap.xbrl_total)} — some balances (often the revolver) aren't disclosed; check the filing</span>` : ''}</div>
       ${(d.cap_structure_notes || []).length ? `<div style="margin-top:12px">${bullets(d.cap_structure_notes)}</div>` : ''}
     </div>`;
   })() : ((d.cap_structure_notes || []).length ? `<div class="section-card"><div class="section-title">Capital Structure</div>${bullets(d.cap_structure_notes)}</div>` : '');

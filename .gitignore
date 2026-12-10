@@ -8,3 +8,10 @@ ngrok.exe
 rating_actions.json
 
 sec_tickers.json
+
+# never commit
+*.rtf
+*.htm
+*.zip
+*.bak
+.DS_Store

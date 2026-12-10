@@ -25,7 +25,7 @@ app.add_middleware(
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 BRAVE_API_KEY     = os.environ.get("BRAVE_API_KEY", "")
 DEFAULT_MODEL     = os.environ.get("DEFAULT_MODEL", "claude-sonnet-5-5")
-BACKEND_VERSION   = "2026-12-10f (corp: issuer vs bond ratings, better debt extraction)"
+BACKEND_VERSION   = "2026-12-10g (corp: cap structure from 10-K + 10-Q + 8-Ks)"
 NAME_MODEL        = os.environ.get("NAME_MODEL", "claude-haiku-5-5")   # fast model for issuer-name expansion
 DB_PATH           = os.environ.get("MUNIRADAR_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "muniradar.db"))
 
@@ -1955,14 +1955,30 @@ async def sec_recent_filings(client: httpx.AsyncClient, cik: int, days: int = 18
                     "url": f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accn}/{r['primaryDocument'][i]}"})
         if len(out) >= 14:
             break
-    latest_periodic = None
+    def _doc(i):
+        accn = r["accessionNumber"][i].replace("-", "")
+        return {"form": r["form"][i], "date": r["filingDate"][i], "period": (r.get("reportDate") or [""] * (i + 1))[i],
+                "items": (r.get("items") or [""] * (i + 1))[i] or "",
+                "url": f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accn}/{r['primaryDocument'][i]}"}
+    latest_periodic = latest_10k = None
     for i, form in enumerate(r.get("form", [])):
-        if form in ("10-Q", "10-K", "10-K/A", "10-Q/A"):
-            accn = r["accessionNumber"][i].replace("-", "")
-            latest_periodic = {"form": form, "date": r["filingDate"][i], "period": (r.get("reportDate") or [""] * (i + 1))[i],
-                               "url": f"https://www.sec.gov/Archives/edgar/data/{int(cik)}/{accn}/{r['primaryDocument'][i]}"}
+        if form in ("10-Q", "10-K", "10-K/A", "10-Q/A") and not latest_periodic:
+            latest_periodic = _doc(i)
+        if form in ("10-K", "10-KT") and not latest_10k:
+            latest_10k = _doc(i)
+        if latest_periodic and latest_10k:
             break
-    return {"latest_periodic": latest_periodic,
+    # 8-Ks reporting new debt / financing after the latest periodic report
+    debt_8ks = []
+    if latest_periodic:
+        for i, form in enumerate(r.get("form", [])):
+            if r["filingDate"][i] <= latest_periodic["date"]:
+                break
+            if form.startswith("8-K") and re.search(r"\b(2\.03|1\.01|2\.04)\b", (r.get("items") or [""] * (i + 1))[i] or ""):
+                debt_8ks.append(_doc(i))
+                if len(debt_8ks) >= 3:
+                    break
+    return {"latest_periodic": latest_periodic, "latest_10k": latest_10k, "debt_8ks": debt_8ks,
             "sic": sub.get("sicDescription", ""), "name": sub.get("name", ""), "tickers": sub.get("tickers", []),
             "state": (sub.get("addresses") or {}).get("business", {}).get("stateOrCountry", ""),
             "fy_end": sub.get("fiscalYearEnd", ""), "filings": out}
@@ -1983,10 +1999,30 @@ def _debt_score(chunk: str) -> int:
     return score
 
 
+_DEBT_NOTE = re.compile(r"(?im)^\s*(?:note\s*\d+\s*[:.\-–]?\s*|\d+\.\s+)"
+                        r"(long[- ]term debt|debt(?: and credit (?:facilities|arrangements))?|borrowings|indebtedness|"
+                        r"financing arrangements[^\n]{0,60}|notes payable and long[- ]term debt|credit facilities and debt)\s*$")
+_NOTE_HEAD = re.compile(r"(?im)^\s*note\s*\d+\s*[:.\-–]?\s*\S")
+
+
+def debt_note(text: str, max_chars: int = 26000) -> str:
+    """The debt footnote itself, by its heading (e.g. 'Note 6: Long-Term Debt') up to the next note."""
+    best = ""
+    for m in _DEBT_NOTE.finditer(text):
+        nxt = _NOTE_HEAD.search(text, m.end() + 50)
+        chunk = text[m.start():(nxt.start() if nxt else m.start() + max_chars)][:max_chars]
+        if len(chunk) > len(best):
+            best = chunk
+    return best if len(best) > 400 else ""
+
+
 def find_debt_section(text: str, width: int = 14000, windows: int = 3) -> str:
-    """Pick the stretches of the filing that read most like the debt footnote, plus the liquidity discussion."""
+    """The debt footnote (by heading) plus the stretches that read most like it, plus the liquidity discussion."""
     if not text:
         return ""
+    note = debt_note(text)
+    if note:
+        windows = 2
     step = 2500
     scored = sorted(((_debt_score(text[i:i + width]), i) for i in range(0, max(1, len(text) - width // 3), step)), reverse=True)
     picked = []
@@ -1995,7 +2031,7 @@ def find_debt_section(text: str, width: int = 14000, windows: int = 3) -> str:
             break
         if all(abs(i - j) >= width for j in picked):
             picked.append(i)
-    parts = [text[i:i + width] for i in sorted(picked)]
+    parts = ([note] if note else []) + [text[i:i + width] for i in sorted(picked) if not (note and text[i:i + 2000] in note)]
     m = None
     for m in re.finditer(r"liquidity and capital resources", text, re.I):
         pass   # take the last mention (MD&A, not the table of contents)
@@ -2017,7 +2053,14 @@ async def sec_filing_text(client: httpx.AsyncClient, url: str) -> str:
 
 CAP_SYSTEM = """You extract a company's debt capital structure from its SEC filing text. Return ONLY JSON. Use only what the text says; never invent instruments or amounts."""
 
-CAP_PROMPT = """From these excerpts of {name}'s {form} (period ending {period}), list every debt instrument outstanding at the period end.
+CAP_PROMPT = """Build {name}'s CURRENT debt capital structure from the SEC filing excerpts below.
+
+How to combine them: the 10-K debt footnote is the full list of instruments (as of fiscal year-end). The 10-Q (if present)
+shows changes since then and quarter-end amounts — apply them (refinancings, new facilities, repayments, revolver draws).
+8-Ks filed after the quarter report NEW debt (e.g. a notes offering) or redemptions — add or remove those instruments too.
+Reported total debt at the latest quarter-end (SEC XBRL): {reported_total}. Use it as a check; if the revolver's drawn
+amount is not stated anywhere, you may derive it as that total minus all other stated amounts ONLY when every other
+amount is stated — then say "derived" in note.
 
 Return {{"as_of": "YYYY-MM-DD", "units_note": "what units the table used",
  "tranches": [{{"instrument": "e.g. 5.25% Senior Notes due 2031 / Term Loan B / Revolving credit facility",
@@ -2026,7 +2069,8 @@ Return {{"as_of": "YYYY-MM-DD", "units_note": "what units the table used",
    "rate": "coupon or spread, e.g. 5.25% or SOFR+2.50%",
    "maturity": "YYYY or YYYY-MM-DD",
    "amount_mm": 1234.5,
-   "facility_size_mm": null, "available_mm": null}}],
+   "facility_size_mm": null, "available_mm": null,
+   "as_of": "YYYY-MM-DD the amount is as of", "source": "10-K | 10-Q | 8-K", "note": "short note, e.g. 'issued Oct 2026 (8-K)', 'derived', 'refinanced Jul 2026'"}}],
  "revolver_note": "one sentence on revolver / ABL size, drawn and availability if stated",
  "other_debt_mm": null}}
 
@@ -2046,19 +2090,36 @@ _RANK_LABEL = {"secured_abl": "Secured (ABL)", "secured_1l": "First-lien secured
                "unsecured": "Senior unsecured", "subordinated": "Subordinated", "other": "Other"}
 
 
-async def build_cap_structure(client: httpx.AsyncClient, name: str, periodic: Optional[dict], fin: dict,
+async def build_cap_structure(client: httpx.AsyncClient, name: str, subs: dict, fin: dict,
                               terms: dict, model: str) -> dict:
-    if not periodic:
+    periodic, tenk = subs.get("latest_periodic"), subs.get("latest_10k")
+    if not periodic and not tenk:
         return {}
-    text = await sec_filing_text(client, periodic["url"])
-    section = find_debt_section(text)
-    if len(section) < 1500:
+    docs = []
+    if tenk:
+        docs.append(("10-K", tenk))
+    if periodic and (not tenk or periodic["url"] != tenk["url"]):
+        docs.append((periodic["form"], periodic))
+    texts = await asyncio.gather(*[sec_filing_text(client, d["url"]) for _, d in docs])
+    eights = subs.get("debt_8ks") or []
+    e_texts = await asyncio.gather(*[sec_filing_text(client, d["url"]) for d in eights]) if eights else []
+    blocks = []
+    for (label, d), txt in zip(docs, texts):
+        sec = find_debt_section(txt, windows=2 if label == "10-K" else 2)
+        if len(sec) > 800:
+            blocks.append(f"=== {label} for period ending {d.get('period') or 'n/a'} (filed {d['date']}) ===\n{sec[:30000]}")
+    for d, txt in zip(eights, e_texts):
+        if txt:
+            blocks.append(f"=== 8-K filed {d['date']} (items {d.get('items')}) — events AFTER the latest quarter ===\n{txt[:6000]}")
+    if not blocks:
         return {}
+    reported_total = _latest_col(fin).get("total_debt")
     try:
-        res = await claude_json(CAP_SYSTEM, CAP_PROMPT.format(name=name, form=periodic["form"], period=periodic.get("period") or "n/a",
-                                                             text=section), max_tokens=8000, model=model)
+        res = await claude_json(CAP_SYSTEM, CAP_PROMPT.format(
+            name=name, reported_total=_fmt_money(reported_total), text="\n\n".join(blocks)), max_tokens=10000, model=model)
     except Exception:
         return {}
+    periodic = periodic or tenk
     tr = [t for t in (res.get("tranches") or []) if isinstance(t, dict) and t.get("instrument")]
     if not tr or not any(isinstance(t.get("amount_mm"), (int, float)) and t["amount_mm"] > 0 for t in tr):
         return {}   # no usable amounts: better to show nothing than an empty table
@@ -2070,6 +2131,9 @@ async def build_cap_structure(client: httpx.AsyncClient, name: str, periodic: Op
             except (TypeError, ValueError):
                 t[k] = None
     tr.sort(key=lambda t: (_RANK_ORDER[t["ranking"]], str(t.get("maturity") or "")))
+
+    # drop facilities that are terminated / never drawn bridges with no commitment left
+    tr = [t for t in tr if not re.search(r"terminated|repaid in full|redeemed in full|extinguished", str(t.get("note") or ""), re.I)]
 
     # Which tranche is this bond? match coupon + maturity year
     cpn = _cpn_float(terms.get("coupon"))
@@ -2094,18 +2158,24 @@ async def build_cap_structure(client: httpx.AsyncClient, name: str, periodic: Op
                        "cum_leverage": (cum / ebitda) if ebitda else None})
     other = (res.get("other_debt_mm") or 0) * 1e6 if isinstance(res.get("other_debt_mm"), (int, float)) else 0
     total = cum + other
+    q_total = total - sum((t.get("amount_mm") or 0) for t in tr if str(t.get("source", "")).upper().startswith("8-K")) * 1e6
     xbrl_total = col.get("total_debt")
-    revolver_avail = sum((t.get("available_mm") or 0) for t in tr) * 1e6 or None
+    is_rev = lambda t: bool(re.search(r"revolv|\bABL\b|asset[- ]based|credit line|line of credit", str(t.get("instrument")), re.I)) \
+        and not re.search(r"bridge", str(t.get("instrument")), re.I)
+    revolver_avail = sum((t.get("available_mm") or 0) for t in tr if is_rev(t)) * 1e6 or None
     if not revolver_avail:
-        revolver_avail = sum(max(0.0, (t.get("facility_size_mm") or 0) - (t.get("amount_mm") or 0))
-                             for t in tr if t.get("facility_size_mm")) * 1e6 or None
+        revolver_avail = sum(max(0.0, t["facility_size_mm"] - t["amount_mm"]) for t in tr
+                             if is_rev(t) and t.get("facility_size_mm") and isinstance(t.get("amount_mm"), (int, float))) * 1e6 or None
     if not revolver_avail and (fin.get("revolver") or {}).get("available"):
         revolver_avail = fin["revolver"]["available"]
     return {
-        "as_of": res.get("as_of") or periodic.get("period"), "source_form": periodic["form"], "source_url": periodic["url"],
-        "source_date": periodic["date"], "units_note": res.get("units_note", ""), "tranches": tr, "layers": layers,
+        "as_of": res.get("as_of") or periodic.get("period"), "source_form": " + ".join(l for l, _ in docs) + (" + 8-K" if eights else ""),
+        "source_url": periodic["url"], "source_date": periodic["date"],
+        "sources": [{"form": l, "date": d["date"], "url": d["url"]} for l, d in docs] + [{"form": "8-K", "date": d["date"], "url": d["url"]} for d in eights], "units_note": res.get("units_note", ""), "tranches": tr, "layers": layers,
         "other_debt": other or None, "total": total, "xbrl_total": xbrl_total,
-        "reconciles": (abs(total - xbrl_total) / xbrl_total <= 0.10) if xbrl_total else None,
+        # compare like with like: debt as of the quarter (exclude instruments added by later 8-Ks)
+        "reconciles": (abs(q_total - xbrl_total) / xbrl_total <= 0.10) if xbrl_total else None,
+        "quarter_total": q_total,
         "ebitda": ebitda, "ebitda_period": col.get("label"), "cash": cash,
         "net_leverage": ((total - (cash or 0)) / ebitda) if ebitda else None,
         "revolver_available": revolver_avail, "revolver_note": res.get("revolver_note", ""),
@@ -2141,7 +2211,8 @@ def cap_text(cap: dict) -> str:
     lines.append(f"Total {_fmt_money(cap['total'])}; net leverage {_fmt_x(cap.get('net_leverage'))}; liquidity "
                  f"(cash + undrawn revolver) {_fmt_money(cap.get('liquidity'))}. {cap.get('revolver_note') or ''}")
     if cap.get("reconciles") is False:
-        lines.append(f"NOTE: tranche total {_fmt_money(cap['total'])} differs from XBRL total debt {_fmt_money(cap['xbrl_total'])} by more than 10% — footnote this.")
+        lines.append(f"NOTE: tranches as of the quarter sum to {_fmt_money(cap.get('quarter_total'))} vs reported total debt "
+                     f"{_fmt_money(cap['xbrl_total'])} (>10% gap, e.g. an undisclosed revolver balance) — footnote this.")
     return "\n".join(lines)
 
 
@@ -2327,7 +2398,7 @@ async def corp_report(cusip: str, figi: dict, model: str) -> dict:
 
         async def cap_task():
             try:
-                return await asyncio.wait_for(build_cap_structure(client, name, subs.get("latest_periodic"), fin, terms, model),
+                return await asyncio.wait_for(build_cap_structure(client, name, subs, fin, terms, model),
                                               timeout=90.0)
             except Exception:
                 return {}
