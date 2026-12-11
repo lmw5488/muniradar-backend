@@ -25,7 +25,7 @@ app.add_middleware(
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 BRAVE_API_KEY     = os.environ.get("BRAVE_API_KEY", "")
 DEFAULT_MODEL     = os.environ.get("DEFAULT_MODEL", "claude-sonnet-5-5")
-BACKEND_VERSION   = "2026-12-11a (library folders by asset class)"
+BACKEND_VERSION   = "2026-12-11b (Tribeca investability framework)"
 NAME_MODEL        = os.environ.get("NAME_MODEL", "claude-haiku-5-5")   # fast model for issuer-name expansion
 DB_PATH           = os.environ.get("MUNIRADAR_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "muniradar.db"))
 
@@ -72,6 +72,18 @@ Return ONLY valid JSON matching this exact schema — no preamble, no markdown, 
   "footnotes": ["Footnote 1 text — e.g. 'Revenue mix not disclosed in available sources; shares estimated from sector norms.'", "Footnote 2 text"],
   "data_note": "Brief disclosure about data currency and sources used in this analysis — specify whether Bloomberg or EMMA was used for issuer identification, and how ratings were sourced"
 }
+
+INVESTABILITY FRAMEWORK (The Tribeca Group's view — apply it as judgment, not as a mechanical rule):
+- What matters is DOWNGRADE RISK and SPREAD-WIDENING / price-beta risk over the holding period. Muni default rates are very low, so default is rarely the deciding factor; never justify a verdict mainly by "default risk is low".
+- The team holds an A-minimum credit-quality standard. Use the AVERAGE rating across agencies as the starting anchor:
+  AAA and AA: comfortable holding long (10-20 years) unless the story argues otherwise.
+  A: more caution the longer the horizon.
+  BBB or lower: very cautious / avoid — below the team's A minimum.
+- Outlook shifts the view: a Negative outlook or watch adds caution (shorter comfort horizon); a Positive outlook reduces it.
+- The story and trajectory matter as much as the rating: structural budget balance, reserves, pension/OPEB burden, debt growth, economic and tax-base trends, governance, political and event risk. A weak or deteriorating story shortens the horizon even for a high rating; an improving one supports longer holding.
+- Calibration example: NYC GO (Aa2/AA, Negative outlook, persistent structural gaps) — no default concern, but meaningful downgrade/spread risk, so the team is comfortable only out to about 5 years: INVESTABLE at 1 and 5 years, CAUTIOUS beyond.
+- Verdicts: INVESTABLE = comfortable buying/holding to that horizon; CAUTIOUS = downgrade or spread risk is meaningful by then (hold only with conviction, prefer shorter); AVOID = likely to fall below the A minimum or face material downgrade/spread risk by then.
+- Each rationale must say what drives the verdict at that horizon (e.g. "Negative outlook and recurring gaps raise downgrade risk beyond 5 years").
 
 KEY METRICS: use the MOST RECENT fiscal year available. The '## Full Text of Recent Reports' section (rating agency releases, financial statements) is the best source for current figures — prefer it over your training data. Always state the fiscal year of each figure.
 
@@ -983,7 +995,7 @@ async def credit_intel(req: CreditIntelRequest):
 3. Revenue sources and security pledge — infer from security type and sector
 4. Key financial metrics vs sector benchmarks (use Bloomberg DSCR/DCOH if provided)
 5. Recent developments — prioritize live web data for anything 2024 or later
-6. Investability is ISSUER-LEVEL: for each horizon (1, 5, 10, 15, 20 years), answer "is this issuer's credit safe to own out to that horizon?" based on its credit trajectory (finances, pensions, economy, structural balance, event risk). The same answer must apply to ANY CUSIP from this issuer — ignore this bond's own maturity, call date, coupon and price entirely
+6. Investability is ISSUER-LEVEL: for each horizon (1, 5, 10, 15, 20 years), apply the INVESTABILITY FRAMEWORK — average rating as the anchor, outlook as an adjustment, and the credit story/trajectory, judged on downgrade and spread-widening risk (not default). The same answer must apply to ANY CUSIP from this issuer — ignore this bond's own maturity, call date, coupon and price entirely
 7. In data_note, confirm Bloomberg was primary source"""
     elif data_source == "openfigi":
         data_instructions = """Generate a complete credit intelligence card. The issuer above is verified by Bloomberg's OpenFIGI service — that is the entity to analyze. Expand Bloomberg's short name to the full official issuer name (e.g. 'NEW YORK CITY-D' -> 'City of New York'), but do not substitute a different entity. The Bloomberg Terminal was unavailable, so ratings must be sourced from the live web data provided below.
@@ -992,7 +1004,7 @@ async def credit_intel(req: CreditIntelRequest):
 3. Mark an agency NR only if no web source mentions that agency's rating at all, with a footnote that web search was inconclusive
 4. Revenue sources and security pledge — infer from security type and sector
 5. Recent developments — use live web data
-6. Investability is ISSUER-LEVEL: for each horizon (1, 5, 10, 15, 20 years), answer "is this issuer's credit safe to own out to that horizon?" based on its credit trajectory (finances, pensions, economy, structural balance, event risk). The same answer must apply to ANY CUSIP from this issuer — ignore this bond's own maturity, call date, coupon and price entirely
+6. Investability is ISSUER-LEVEL: for each horizon (1, 5, 10, 15, 20 years), apply the INVESTABILITY FRAMEWORK — average rating as the anchor, outlook as an adjustment, and the credit story/trajectory, judged on downgrade and spread-widening risk (not default). The same answer must apply to ANY CUSIP from this issuer — ignore this bond's own maturity, call date, coupon and price entirely
 7. In data_note, note that the issuer was verified via Bloomberg OpenFIGI and ratings sourced from web search"""
     elif data_source == "emma":
         data_instructions = """Generate a complete credit intelligence card. The issuer name above is verified from EMMA — use it exactly. Bloomberg was unavailable so ratings must be sourced from the live web data provided below.
@@ -1001,7 +1013,7 @@ async def credit_intel(req: CreditIntelRequest):
 3. Mark an agency NR only if no web source mentions that agency's rating at all, with a footnote that web search was inconclusive
 4. Revenue sources and security pledge — infer from security type and sector
 5. Recent developments — use live web data
-6. Investability is ISSUER-LEVEL: for each horizon (1, 5, 10, 15, 20 years), answer "is this issuer's credit safe to own out to that horizon?" based on its credit trajectory (finances, pensions, economy, structural balance, event risk). The same answer must apply to ANY CUSIP from this issuer — ignore this bond's own maturity, call date, coupon and price entirely
+6. Investability is ISSUER-LEVEL: for each horizon (1, 5, 10, 15, 20 years), apply the INVESTABILITY FRAMEWORK — average rating as the anchor, outlook as an adjustment, and the credit story/trajectory, judged on downgrade and spread-widening risk (not default). The same answer must apply to ANY CUSIP from this issuer — ignore this bond's own maturity, call date, coupon and price entirely
 7. In data_note, note that issuer was verified via EMMA and ratings sourced from web search"""
     else:
         data_instructions = """WARNING: No verified issuer data was available from Bloomberg or EMMA. Do NOT guess the issuer from the CUSIP digits.
