@@ -25,7 +25,7 @@ app.add_middleware(
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 BRAVE_API_KEY     = os.environ.get("BRAVE_API_KEY", "")
 DEFAULT_MODEL     = os.environ.get("DEFAULT_MODEL", "claude-sonnet-5-5")
-BACKEND_VERSION   = "2026-12-10k (removed rating overrides)"
+BACKEND_VERSION   = "2026-12-11a (library folders by asset class)"
 NAME_MODEL        = os.environ.get("NAME_MODEL", "claude-haiku-5-5")   # fast model for issuer-name expansion
 DB_PATH           = os.environ.get("MUNIRADAR_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "muniradar.db"))
 
@@ -1559,7 +1559,7 @@ def list_issuers():
             "id": r["id"], "name": r["name"], "state": r["state"], "sector": r["sector"],
             "saved_at": r["saved_at"],
             "cusips": r["cusips"].split(",") if r["cusips"] else [],
-            "recommendation": normalize_rec(rep.get("overall_recommendation")),
+            "kind": "corp" if rep.get("kind") == "corp" else "muni",
         })
     return out
 

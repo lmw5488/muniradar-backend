@@ -805,6 +805,14 @@ sup.fn a { color: var(--gold); text-decoration: none; font-weight: 700; }
 .c-rat-cap { font-size: 10px; color: var(--text-dim); text-align: right; margin-top: 4px; letter-spacing: .04em; }
 @media print { .c-liq { grid-template-columns: repeat(4, 1fr) !important; } }
 
+
+/* library folders */
+.lib-folder { margin-bottom: 6px; }
+.lib-folder-head { display: flex; align-items: center; gap: 8px; width: 100%; background: transparent; border: none; border-bottom: 1px solid var(--border-dim); color: var(--gold); font: inherit; font-size: 12px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; padding: 10px 6px; cursor: pointer; text-align: left; }
+.lib-folder-head:hover { color: var(--gold-light, var(--gold)); }
+.lib-folder-n { margin-left: auto; color: var(--text-dim); font-weight: 600; letter-spacing: 0; }
+.lib-chev { transition: transform .15s; color: var(--text-dim); }
+.lib-chev.open { transform: rotate(90deg); }
 </style>
 
 <!-- no settings overlay -->
@@ -1627,15 +1635,36 @@ function renderLibrary() {
       `<div class="library-empty">${libraryItems.length ? 'No matches' : 'No saved issuers yet. Every new report is saved here automatically.'}</div>`;
     return;
   }
-  document.getElementById('library-list').innerHTML = rows.map(x => `
+  const item = x => `
     <div class="library-item" onclick="openFromLibrary(${x.id})">
       <div class="library-item-main">
         <div class="library-item-name">${escHtml(x.name || 'Unknown issuer')}</div>
-        <div class="library-item-meta">${escHtml([x.state, x.sector].filter(Boolean).join(' · '))} · ${escHtml(fmtDate(x.saved_at))} · ${(x.cusips || []).length} CUSIP${(x.cusips || []).length === 1 ? '' : 's'}</div>
+        <div class="library-item-meta">${escHtml([x.state, (x.sector || '').replace(/^Corporate · /, '')].filter(Boolean).join(' · '))} · ${escHtml(fmtDate(x.saved_at))} · ${(x.cusips || []).length} CUSIP${(x.cusips || []).length === 1 ? '' : 's'}</div>
       </div>
-      <span class="library-rec" style="color:${recColorOf(normRec(x.recommendation))}">${escHtml(normRec(x.recommendation))}</span>
       <button class="library-del" title="Remove from library" aria-label="Remove" onclick="event.stopPropagation(); deleteIssuer(${x.id})">×</button>
-    </div>`).join('');
+    </div>`;
+  const folders = [['muni', 'Munis'], ['corp', 'Corporates']].map(([k, label]) => {
+    const list = rows.filter(x => (x.kind || 'muni') === k);
+    const open = q ? true : !libClosed[k];
+    return `
+    <div class="lib-folder">
+      <button class="lib-folder-head" onclick="toggleLibFolder('${k}')" aria-expanded="${open}">
+        <svg class="lib-chev${open ? ' open' : ''}" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="9 6 15 12 9 18"/></svg>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+        <span>${label}</span><span class="lib-folder-n">${list.length}</span>
+      </button>
+      ${open ? (list.length ? list.map(item).join('') : `<div class="library-empty" style="padding:10px 16px">${q ? 'No matches' : 'None saved yet'}</div>`) : ''}
+    </div>`;
+  }).join('');
+  document.getElementById('library-list').innerHTML = folders;
+}
+
+let libClosed = {};
+try { libClosed = JSON.parse(localStorage.getItem('muniradar.libClosed') || '{}'); } catch (e) {}
+function toggleLibFolder(k) {
+  libClosed[k] = !libClosed[k];
+  try { localStorage.setItem('muniradar.libClosed', JSON.stringify(libClosed)); } catch (e) {}
+  renderLibrary();
 }
 
 async function openFromLibrary(id) {
