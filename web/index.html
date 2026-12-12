@@ -794,7 +794,14 @@ sup.fn a { color: var(--gold); text-decoration: none; font-weight: 700; }
 .c-mat-bar.over { background: var(--red); }
 .c-mat-val { font-size: 12px; color: var(--text-muted); margin-bottom: 4px; }
 .c-mat-lbl { font-size: 12px; color: var(--text-dim); padding-top: 6px; border-top: 1px solid var(--border); width: 100%; text-align: center; }
-.c-cap td:first-child { white-space: normal; color: var(--text); }
+.c-cap { table-layout: fixed; }
+.c-cap td { white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
+.c-cap td:first-child { color: var(--text); }
+.c-cap td:not(:first-child) { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.c-cap .c-layer td, .c-cap .c-total td { vertical-align: middle; }
+.c-inst { line-height: 1.35; }
+.c-src { font-size: 9.5px; font-weight: 700; letter-spacing: .04em; color: var(--text-dim); border: 1px solid var(--border); border-radius: 3px; padding: 0 4px; margin-left: 4px; vertical-align: 1px; }
+.c-nd { color: var(--text-dim); font-style: italic; }
 .c-cap .c-sub { font-size: 11px; color: var(--text-dim); }
 .c-cap .c-layer td { color: var(--gold); font-weight: 600; border-bottom: 1px solid var(--border); background: rgba(201,169,110,0.05); }
 .c-cap .c-total td { font-weight: 700; color: var(--text); border-top: 1px solid var(--border); }
@@ -1404,26 +1411,37 @@ function renderCorpCard(d, cusip) {
   // Capital structure table
   const capSection = cap.tranches && cap.tranches.length ? (() => {
     const RL = { secured_abl: 'Secured (ABL)', secured_1l: 'First-lien secured', secured_2l: 'Second-lien secured', unsecured: 'Senior unsecured', subordinated: 'Subordinated', other: 'Other' };
+    const clip = (s, n) => { s = String(s || ''); return s.length > n ? s.slice(0, n - 1).trimEnd() + '…' : s; };
+    const MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    const fmtMat = m => { const s = String(m || '').trim(); const x = s.match(/^(\d{4})-(\d{2})(?:-\d{2})?$/); return x ? `${MON[+x[2] - 1]} ${x[1]}` : (s || '—'); };
+    const amt = x => (x.amount_mm == null || isNaN(x.amount_mm)) ? '<span class="c-nd" title="Balance not disclosed in the filings">n/d</span>' : cMoney(x.amount_mm * 1e6);
     const rows = [];
     (cap.layers || []).forEach(layer => {
-      cap.tranches.filter(x => x.ranking === layer.ranking).forEach(x => rows.push(`
-        <tr class="${x.match ? 'c-this' : ''}"><td>${escHtml(x.instrument)}${x.match === 'this' ? ' <span class="c-this-tag">This bond</span>' : x.match === 'possible' ? ' <span class="c-this-tag">Possible match</span>' : ''}
-          ${x.issuer_entity && !/^parent$/i.test(x.issuer_entity) && normCo(x.issuer_entity) !== normCo(i.name) ? `<div class="c-sub">${escHtml(x.issuer_entity)}</div>` : ''}
-          ${x.note ? `<div class="c-sub">${escHtml(x.note)}${x.source ? ' · ' + escHtml(x.source) : ''}</div>` : ''}</td>
-          <td>${escHtml(x.rate && !/not stated/i.test(x.rate) ? x.rate : '—')}</td><td>${escHtml(String(x.maturity || '—'))}</td>
-          <td>${x.facility_size_mm ? cMoney(x.facility_size_mm * 1e6) : ''}</td><td>${cMoney((x.amount_mm || 0) * 1e6)}</td><td></td></tr>`));
+      cap.tranches.filter(x => x.ranking === layer.ranking).forEach(x => {
+        const ent = x.issuer_entity && !/^parent$/i.test(x.issuer_entity) && normCo(x.issuer_entity) !== normCo(i.name) ? x.issuer_entity : '';
+        const sub = [ent, x.note].filter(Boolean).join(' · ');
+        const rate = x.rate && !/not stated/i.test(x.rate) ? x.rate : '—';
+        rows.push(`
+        <tr class="${x.match ? 'c-this' : ''}">
+          <td title="${escHtml([x.instrument, ent, x.note].filter(Boolean).join(' — '))}"><div class="c-inst">${escHtml(clip(x.instrument, 60))}${x.match === 'this' ? ' <span class="c-this-tag">This bond</span>' : x.match === 'possible' ? ' <span class="c-this-tag">Possible match</span>' : ''}${x.source ? ` <span class="c-src">${escHtml(x.source)}</span>` : ''}</div>
+            ${sub ? `<div class="c-sub">${escHtml(clip(sub, 90))}</div>` : ''}</td>
+          <td title="${escHtml(rate)}">${escHtml(clip(rate, 22))}</td><td>${escHtml(fmtMat(x.maturity))}</td>
+          <td>${x.facility_size_mm ? cMoney(x.facility_size_mm * 1e6) : ''}</td><td>${amt(x)}</td><td></td></tr>`);
+      });
       rows.push(`<tr class="c-layer"><td colspan="4">Through ${escHtml(RL[layer.ranking] || layer.label)}</td><td>${cMoney(layer.cumulative)}</td><td>${cX(layer.cum_leverage)}</td></tr>`);
     });
-    if (cap.other_debt) rows.push(`<tr><td>Finance leases &amp; other</td><td></td><td></td><td></td><td>${cMoney(cap.other_debt)}</td><td></td></tr>`);
+    if (cap.other_debt) rows.push(`<tr><td colspan="4">Finance leases &amp; other</td><td>${cMoney(cap.other_debt)}</td><td></td></tr>`);
+    const nd = cap.tranches.some(x => x.amount_mm == null);
     return `<div class="section-card"><div class="section-title">Capital Structure</div>
       <div class="c-scroll"><table class="c-table c-cap">
+        <colgroup><col style="width:40%"><col style="width:15%"><col style="width:10%"><col style="width:10%"><col style="width:13%"><col style="width:12%"></colgroup>
         <thead><tr><th>Instrument</th><th>Coupon / spread</th><th>Maturity</th><th>Facility</th><th>Outstanding</th><th>Cum. leverage</th></tr></thead>
         <tbody>${rows.join('')}
           <tr class="c-total"><td colspan="4">Total debt</td><td>${cMoney(cap.total)}</td><td>${cX(cap.ebitda ? cap.total / cap.ebitda : null)}</td></tr>
           <tr><td colspan="4">Less cash &amp; ST investments</td><td>${cMoney(cap.cash != null ? -cap.cash : null)}</td><td></td></tr>
           <tr class="c-total"><td colspan="4">Net debt</td><td>${cMoney(cap.cash != null ? cap.total - cap.cash : null)}</td><td>${cX(cap.net_leverage)}</td></tr>
         </tbody></table></div>
-      <div class="c-legend">Leverage = cumulative debt ÷ ${escHtml(cap.ebitda_period || '')} EBITDA · as of ${escHtml(cap.as_of || '')}, from ${(cap.sources && cap.sources.length ? cap.sources : [{ form: cap.source_form, date: cap.source_date, url: cap.source_url }]).map(s => `<a href="${escHtml(s.url || '#')}" target="_blank" rel="noopener">${escHtml(s.form || '')} (${escHtml(fmtShortDate(s.date))})</a>`).join(', ')} — debt notes read by AI${cap.reconciles === false ? ` · <span class="c-down">Instruments as of quarter-end sum to ${cMoney(cap.quarter_total ?? cap.total)} vs reported total debt ${cMoney(cap.xbrl_total)} — some balances (often the revolver) aren't disclosed; check the filing</span>` : ''}</div>
+      <div class="c-legend">Leverage = cumulative debt ÷ ${escHtml(cap.ebitda_period || '')} EBITDA · as of ${escHtml(fmtMat(cap.as_of) || '')}${nd ? ' · n/d = balance not disclosed' : ''} · from ${(cap.sources && cap.sources.length ? cap.sources : [{ form: cap.source_form, date: cap.source_date, url: cap.source_url }]).map(s => `<a href="${escHtml(s.url || '#')}" target="_blank" rel="noopener">${escHtml(s.form || '')} (${escHtml(fmtShortDate(s.date))})</a>`).join(', ')} — debt notes read by AI · hover a row for full detail${cap.reconciles === false ? ` · <span class="c-down">Instruments as of quarter-end sum to ${cMoney(cap.quarter_total ?? cap.total)} vs reported total debt ${cMoney(cap.xbrl_total)} — some balances (often the revolver) aren't disclosed</span>` : ''}</div>
       ${(d.cap_structure_notes || []).length ? `<div style="margin-top:12px">${bullets(d.cap_structure_notes)}</div>` : ''}
     </div>`;
   })() : ((d.cap_structure_notes || []).length ? `<div class="section-card"><div class="section-title">Capital Structure</div>${bullets(d.cap_structure_notes)}</div>` : '');

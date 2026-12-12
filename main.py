@@ -25,7 +25,7 @@ app.add_middleware(
 ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "")
 BRAVE_API_KEY     = os.environ.get("BRAVE_API_KEY", "")
 DEFAULT_MODEL     = os.environ.get("DEFAULT_MODEL", "claude-sonnet-5-5")
-BACKEND_VERSION   = "2026-12-11b (Tribeca investability framework)"
+BACKEND_VERSION   = "2026-12-11c (cleaner cap structure table)"
 NAME_MODEL        = os.environ.get("NAME_MODEL", "claude-haiku-5-5")   # fast model for issuer-name expansion
 DB_PATH           = os.environ.get("MUNIRADAR_DB", os.path.join(os.path.dirname(os.path.abspath(__file__)), "muniradar.db"))
 
@@ -2082,9 +2082,13 @@ Return {{"as_of": "YYYY-MM-DD", "units_note": "what units the table used",
    "maturity": "YYYY or YYYY-MM-DD",
    "amount_mm": 1234.5,
    "facility_size_mm": null, "available_mm": null,
-   "as_of": "YYYY-MM-DD the amount is as of", "source": "10-K | 10-Q | 8-K", "note": "short note, e.g. 'issued Oct 2026 (8-K)', 'derived', 'refinanced Jul 2026'"}}],
+   "as_of": "YYYY-MM-DD the amount is as of", "source": "10-K | 10-Q | 8-K", "note": "<= 8 words, e.g. 'Issued Oct 2026', 'Refinanced Jul 2026', 'Balance not disclosed'"}}],
  "revolver_note": "one sentence on revolver / ABL size, drawn and availability if stated",
  "other_debt_mm": null}}
+
+FORMAT (this goes in a compact table): instrument <= 45 chars, plain name like "4.25% Senior Notes due 2028" or
+"Term Loan B" or "$800M Revolving Credit Facility". rate <= 16 chars: "4.25%", "SOFR+1.75%", "SOFR+grid" — no explanations.
+maturity as YYYY-MM-DD when known, else YYYY. If an amount is not disclosed, use null (never 0 unless it is truly undrawn).
 
 Rules: amount_mm = principal outstanding in USD MILLIONS (convert thousands -> millions). For revolvers/ABLs put the
 commitment in facility_size_mm, the drawn amount in amount_mm (0 if undrawn) and availability in available_mm if stated.
@@ -2197,7 +2201,7 @@ async def build_cap_structure(client: httpx.AsyncClient, name: str, subs: dict, 
 
 def _cpn_float(x) -> Optional[float]:
     """'5.25%' / '5 1/4' / '5.25' -> 5.25 ; spreads like 'SOFR+2.50%' -> None."""
-    s = str(x or "").strip()
+    s = re.sub(r"\(.*?\)", "", str(x or "")).strip()     # drop notes like "(swapped to SOFR+3.28%)"
     if not s or re.search(r"sofr|libor|prime|base|floating|\+", s, re.I):
         return None
     m = re.match(r"\s*(\d+(?:\.\d+)?)(?:\s+(\d)/(\d))?", s)
